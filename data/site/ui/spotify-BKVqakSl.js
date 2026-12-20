@@ -1,0 +1,1 @@
+import{i as e,p as t,t as n}from"./SpotifyOverlay-Cx0eEUNe.js";t(e(n,{}),document.getElementById(`overlay`));
