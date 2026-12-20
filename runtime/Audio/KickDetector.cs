@@ -82,8 +82,9 @@ public sealed class KickDetector
             _statsRate = HopSeconds / StatsSeconds;
         }
 
-        foreach (var x in mono)
+        foreach (var raw in mono)
         {
+            var x = float.IsFinite(raw) ? raw : 0f;
             // Two one-pole low-passes: 12 dB an octave, so the hats and the vocals stay out.
             _lp1 += _alpha * (x - _lp1);
             _lp2 += _alpha * (_lp1 - _lp2);

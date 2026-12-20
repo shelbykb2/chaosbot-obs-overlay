@@ -2,7 +2,7 @@
 // and the streamer's switches and minimums decide what shows.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fraction, headline, readAlert, readGoal, sampleAlert, settingFor, wanted } from '../src/shared/alerts.ts';
+import { fraction, headline, headlineParts, readAlert, readGoal, sampleAlert, settingFor, wanted } from '../src/shared/alerts.ts';
 
 test('a good event reads through, and odd ones are dropped', () => {
   const a = readAlert({ id: 'e1', kind: 'bits', name: 'NovaKade', amount: 500, message: 'hi\u0007 there', test: false });
@@ -39,6 +39,15 @@ test('goals read and the fill stays between empty and full', () => {
   assert.equal(fraction(5, 10), 0.5);
   assert.equal(fraction(15, 10), 1);
   assert.equal(fraction(5, 0), 0);
+});
+
+test('headlineParts bolds only the {name} placeholder even when the name appears earlier in the template', () => {
+  const a = readAlert({ id: '2', kind: 'follow', name: 'just', amount: 0 })!;
+  assert.deepEqual(headlineParts(a, 'New just-in follow from {name}!'), [
+    { text: 'New just-in follow from ', bold: false },
+    { text: 'just', bold: true },
+    { text: '!', bold: false },
+  ]);
 });
 
 test('the editor samples cover every kind', () => {

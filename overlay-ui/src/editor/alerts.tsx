@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { ALERT_KINDS, fraction, headline, readAlert, readGoal, sampleAlert, wanted, type AlertKind, type TwitchAlert } from '../shared/alerts';
+import { ALERT_KINDS, fraction, headlineParts, readAlert, readGoal, sampleAlert, wanted, type AlertKind, type TwitchAlert } from '../shared/alerts';
 import { useHub } from '../shared/hub';
 import { imageUrl } from '../shared/images';
 import { Region } from '../shared/Region';
@@ -104,13 +104,14 @@ function useAlerts(el: El, live: boolean, playing: boolean): { alert: TwitchAler
     }
     let n = 0;
     const push = () => {
+      if (queue.current.length >= 10) return;
       queue.current.push(sampleAlert(n++));
       if (!busy.current) next();
     };
     push();
     const t = window.setInterval(push, (num(p.duration, 3, 15, 6) + 1.2) * 1000);
     return () => window.clearInterval(t);
-  }, [live, playing]);
+  }, [live, playing, p.duration]);
 
   return { alert: cur?.alert ?? null, phase: cur?.phase ?? 'out' };
 }
@@ -121,9 +122,7 @@ function AlertStage({ el, live, playing }: StageProps) {
   if (!alert) return null;
   const style = p.style === 'banner' || p.style === 'pop' ? p.style : 'card';
   const pic = imageUrl(p.file, !!live);
-  const text = headline(alert, typeof p['t_' + alert.kind] === 'string' ? (p['t_' + alert.kind] as string) : undefined);
-  const name = alert.name;
-  const at = text.indexOf(name);
+  const parts = headlineParts(alert, typeof p['t_' + alert.kind] === 'string' ? (p['t_' + alert.kind] as string) : undefined);
   return (
     <Region rect={fractionRect(el)} design={{ w: el.rect.w, h: el.rect.h }} opacity={num(p.opacity, 0.2, 1, 1)}>
       <div
@@ -141,15 +140,7 @@ function AlertStage({ el, live, playing }: StageProps) {
           )}
           <div class="al-words">
             <div class="al-head">
-              {at >= 0 ? (
-                <>
-                  {text.slice(0, at)}
-                  <b>{name}</b>
-                  {text.slice(at + name.length)}
-                </>
-              ) : (
-                text
-              )}
+              {parts.map((part, i) => (part.bold ? <b key={i}>{part.text}</b> : part.text))}
             </div>
             {p.showMessage !== false && alert.message && <div class="al-msg">{alert.message}</div>}
           </div>

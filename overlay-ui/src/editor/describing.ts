@@ -30,7 +30,8 @@ export function openDescribe(change = false) {
 }
 
 export function closeDescribe() {
-  set({ describe: { ...get().describe, open: false, error: '' } });
+  pending = null;
+  set({ describing: false, describe: { ...get().describe, open: false, error: '' } });
 }
 
 export function describeLayout(words: string, picture: boolean) {
@@ -114,7 +115,10 @@ export function throwAwayDraft() {
   if (!d) return;
   set({ draft: null, describe: { open: false, change: false, error: '' } });
   commit((doc) => {
-    if (doc.scenes.length > 1) doc.scenes = doc.scenes.filter((s) => s.id !== d.id);
+    if (doc.scenes.length > 1) {
+      doc.scenes = doc.scenes.filter((s) => s.id !== d.id);
+      if (doc.activeSceneId === d.id) doc.activeSceneId = doc.scenes[0].id;
+    }
   });
   if (get().editingId === d.id) set({ editingId: null, sel: [], chaosSel: false });
 }

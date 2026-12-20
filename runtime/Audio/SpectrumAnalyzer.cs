@@ -16,8 +16,8 @@ public sealed class SpectrumAnalyzer
     public const double LowHz = 50;
     public const double HighHz = 16000;
 
-    // A full-scale sine reads 0 dB. Music's treble sits far below its bass, so the floor slides up
-    // with frequency (a pink-noise tilt) and the bars use the whole height at every pitch.
+    // A full-scale sine reads 0 dB. Music's treble sits far below its bass (roughly -3 dB/octave),
+    // so higher bands receive a positive pink-noise tilt and use the whole height at every pitch.
     public const double FloorDb = -78;
     public const double CeilingDb = -18;
     public const double TiltDbPerOctave = 3.0;
@@ -101,7 +101,7 @@ public sealed class SpectrumAnalyzer
 
     /// <summary>dB (0 = full-scale sine) to 0..1 against the band's tilted floor and ceiling.</summary>
     public static double ToUnit(double db, double tiltDb = 0)
-        => Math.Clamp((db - (FloorDb + tiltDb)) / (CeilingDb - FloorDb), 0, 1);
+        => Math.Clamp((db + tiltDb - FloorDb) / (CeilingDb - FloorDb), 0, 1);
 
     /// <summary>
     /// dB (tilt already removed) to 0..1 against the automatic-gain scale whose top is <paramref name="topDb"/>.
@@ -146,9 +146,9 @@ public sealed class SpectrumAnalyzer
                 }
             }
 
-            foreach (var s in mono)
+            foreach (var raw in mono)
             {
-                _ring[_write] = s;
+                _ring[_write] = float.IsFinite(raw) ? raw : 0f;
                 _write = (_write + 1) % FftSize;
             }
 
@@ -165,6 +165,7 @@ public sealed class SpectrumAnalyzer
             Array.Clear(_ring);
             Array.Clear(_shown);
             _write = 0;
+            _sampleRate = 0;
             _pushedSinceFrame = 0;
             _kicks.Reset();
             _topDb = AgcMinTopDb;
@@ -193,12 +194,16 @@ public sealed class SpectrumAnalyzer
             if (_pushedSinceFrame == 0)
             {
                 // No packets since the last frame: the device is silent. Slide a hop of zeros in.
-                var hop = Math.Min(FftSize, _sampleRate / 30);
+                var hop = Math.Min(FftSize, Math.Max(1, _sampleRate / 30));
                 for (var i = 0; i < hop; i++)
                 {
                     _ring[_write] = 0;
                     _write = (_write + 1) % FftSize;
                 }
+
+                Span<float> silence = stackalloc float[Math.Min(hop, 2048)];
+                silence.Clear();
+                _kicks.Push(silence, _sampleRate);
             }
 
             _pushedSinceFrame = 0;
@@ -224,7 +229,7 @@ public sealed class SpectrumAnalyzer
                 }
 
                 var amp = Math.Sqrt(power / count) * norm;
-                _bandDb[b] = (20 * Math.Log10(Math.Max(amp, 1e-9))) - _tiltDb[b];
+                _bandDb[b] = (20 * Math.Log10(Math.Max(amp, 1e-9))) + _tiltDb[b];
                 framePeak = Math.Max(framePeak, _bandDb[b]);
             }
 

@@ -62,6 +62,13 @@ $dlib = Get-ChildItem -LiteralPath $dlibRoot -Recurse -Filter "Azure.CodeSigning
     Select-Object -First 1
 if (-not $dlib) { throw "Azure.CodeSigning.Dlib.dll x64 not found under $dlibRoot" }
 
+foreach ($tool in @($signtool, $dlib)) {
+    $toolSig = Get-AuthenticodeSignature -LiteralPath $tool.FullName
+    if ($toolSig.Status -ne "Valid" -or $toolSig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+        throw "Refusing to execute unverified signing binary: $($tool.FullName) ($($toolSig.Status))"
+    }
+}
+
 $metadataPath = Join-Path $cache "metadata.json"
 $correlation = if ($env:GITHUB_RUN_ID) { $env:GITHUB_RUN_ID } else { $env:COMPUTERNAME }
 $metadata = [ordered]@{

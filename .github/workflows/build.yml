@@ -37,9 +37,9 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($process.ExitCode)." }
           if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) { throw 'Inno Setup compiler was not installed.' }
 
-      - name: UI tests
+      - name: UI tests and build
         working-directory: overlay-ui
-        run: npm ci && npm test
+        run: npm ci && npm test && npm run build
 
       - name: Runtime tests
         run: dotnet run --configuration Release --project runtime-tests/OverlayRuntime.Tests.csproj
@@ -49,9 +49,12 @@ jobs:
 
       - name: Build installer
         shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $version = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { (Get-Content buildspec.json -Raw | ConvertFrom-Json).version + '-beta.1' }
-          ./tools/Build-Installer.ps1 -Version $version
+          $version = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME.TrimStart('v') } else { (Get-Content buildspec.json -Raw | ConvertFrom-Json).version + '-beta.1' }
+          ./tools/Build-Installer.ps1 -Version $version -SkipUiBuild
 
       # Reuses the build folder the installer just configured, so OBS's dependencies download once.
       - name: Native tests

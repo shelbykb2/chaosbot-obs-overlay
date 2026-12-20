@@ -135,10 +135,15 @@ static void put_then_manifest_then_delete()
 	CHECK(read_bytes(site_dir() + "/scene/layout.json") == body);
 	CHECK(manifest_hash("scene/layout.json") == sha(body));
 
-	// The manifest caches hashes by size and time, so a rewrite must still show the new hash.
+	// The manifest caches hashes by size and time, so a rewrite (including same-size) must still show the new hash.
 	const QByteArray changed = R"({"layers":[1]})";
 	CHECK(handle_sync("PUT", "/sync/files/scene/layout.json", auth(), changed).code == 204);
 	CHECK(manifest_hash("scene/layout.json") == sha(changed));
+
+	const QByteArray same_size = R"({"layers":[2]})";
+	CHECK(same_size.size() == changed.size());
+	CHECK(handle_sync("PUT", "/sync/files/scene/layout.json", auth(), same_size).code == 204);
+	CHECK(manifest_hash("scene/layout.json") == sha(same_size));
 
 	CHECK(handle_sync("DELETE", "/sync/files/scene/layout.json", auth(), "").code == 204);
 	CHECK(!QFile::exists(site_dir() + "/scene/layout.json"));
@@ -155,7 +160,8 @@ static void sync_writes_only_inside_the_allowed_folders()
 	CHECK(handle_sync("PUT", "/sync/files/scene/", auth(), "x").code == 400);
 	for (const char *bad : {"/sync/files/scene/../../evil.txt", "/sync/files/scene/%2e%2e/evil.txt",
 				"/sync/files/scene\\evil.txt", "/sync/files/scene/c:evil.txt", "/sync/files/scene/con.txt",
-				"/sync/files/scene/evil.", "/sync/files/scene//evil.txt", "/sync/files/scene/a%00b"}) {
+				"/sync/files/scene/con%20.txt", "/sync/files/scene/evil.", "/sync/files/scene//evil.txt",
+				"/sync/files/scene/a%00b"}) {
 		const int code = handle_sync("PUT", bad, auth(), "x").code;
 		CHECK(code == 400);
 		if (code != 400) std::fprintf(stderr, "  path %s gave %d\n", bad, code);
@@ -169,9 +175,11 @@ static void request_paths_resolve_inside_the_site()
 	CHECK(clean_request_path("/", &rel) && rel.isEmpty());
 	CHECK(clean_request_path("/scene/index.html", &rel) && rel == "scene/index.html");
 	CHECK(clean_request_path("/a%20b.png", &rel) && rel == "a b.png");
+	CHECK(clean_request_path("/scene/file..v2.png", &rel) && rel == "scene/file..v2.png");
 	CHECK(!clean_request_path("scene", &rel));
 	CHECK(!clean_request_path("//host/share", &rel));
 	CHECK(!clean_request_path("/lpt1", &rel));
+	CHECK(!clean_request_path("/nul%20.json", &rel));
 
 	QDir(site_dir()).mkpath("scene");
 	QFile f(site_dir() + "/scene/index.html");

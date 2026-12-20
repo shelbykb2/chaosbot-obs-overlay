@@ -20,6 +20,7 @@ export class HubState {
     if (['chatHistory', 'chat', 'chatClear'].includes(name)) this.values.set('chatHistory', { lines: this.lines });
     if (['overlayConfig', 'nowPlaying', 'spotifyConfig', 'scene', 'scenePreview', 'commandFeed'].includes(name)) this.values.set(name, arg);
     if (name === 'scene') {
+      this.values.delete('scenePreview');
       const doc = o.doc as { scenes?: { elements?: { id: string; type: string }[] }[] } | undefined;
       const ids = new Set(doc?.scenes?.flatMap((s) => s.elements?.filter((e) => e.type === 'goal').map((e) => e.id) ?? []));
       for (const id of this.goals.keys()) if (!ids.has(id)) this.goals.delete(id);

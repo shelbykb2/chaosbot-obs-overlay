@@ -167,8 +167,11 @@ export function startDemo(h: Handlers): () => void {
   // only when the page is framed. A paused card leaves after the grace period like a live one,
   // so a paused preview goes fully idle.
   const framed = window.parent !== window;
+  const allowedOrigin = (origin: string) =>
+    origin === location.origin ||
+    /^http:\/\/(127\.0\.0\.1|localhost):(5260|5261|5051)$/.test(origin);
   const onMessage = (e: MessageEvent) => {
-    if (!framed || e.source !== window.parent || !e.data || typeof e.data !== 'object') return;
+    if (!framed || e.source !== window.parent || !allowedOrigin(e.origin) || !e.data || typeof e.data !== 'object') return;
     const msg = e.data as { type?: unknown; config?: unknown; playing?: unknown; next?: unknown };
     if (msg.type === 'spotifyConfig') {
       h.spotifyConfig(msg.config);
@@ -179,7 +182,16 @@ export function startDemo(h: Handlers): () => void {
   };
   window.addEventListener('message', onMessage);
   // Tells the parent frame that messages are heard from now on.
-  if (framed) window.parent.postMessage({ type: 'spotifyDemoReady' }, '*');
+  if (framed) {
+    let target = location.origin;
+    try {
+      const refOrigin = document.referrer ? new URL(document.referrer).origin : '';
+      if (allowedOrigin(refOrigin)) target = refOrigin;
+    } catch {
+      // keep same-origin fallback
+    }
+    window.parent.postMessage({ type: 'spotifyDemoReady' }, target);
+  }
 
   load(st.idx);
   runFrames(true);

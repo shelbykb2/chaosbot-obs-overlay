@@ -18,27 +18,35 @@ public sealed class Feeds(OverlayState state, Connections connections, IHubConte
     DateTimeOffset nextTwitchCheck = DateTimeOffset.MinValue;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken) {
-        var twitchTask = TwitchLoop(stoppingToken);
-        var spotifyTask = SpotifyLoop(stoppingToken);
+        using var childCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var twitchTask = TwitchLoop(childCts.Token);
+        var spotifyTask = SpotifyLoop(childCts.Token);
         try {
             while (!stoppingToken.IsCancellationRequested) {
-                if (parentPid > 0 && !ParentAlive()) { lifetime.StopApplication(); return; }
-                var imported=state.ImportLegacyCompanion(configuration["companion-site"]);
-                if (state.ReadExternal() || imported) {
-                    var document = state.Document;
-                    connections.ReconcileGoals();
-                    connections.ImportExternalScene?.Invoke(document.DeepClone().AsObject());
-                    connections.NotifySceneChangedExternally(document.DeepClone().AsObject());
-                    await hub.Clients.All.SendAsync("scene", state.Wire(), stoppingToken);
-                    await hub.Clients.All.SendAsync("spotifyConfig", connections.CardConfig(), stoppingToken);
-                    await connections.SendGoals(hub.Clients.All);
-                }
-                await SwitchForFocusedGame(stoppingToken);
-                if (DateTimeOffset.UtcNow >= nextCompanion) { nextCompanion = DateTimeOffset.UtcNow.AddSeconds(15); await connections.CheckCompanionAsync(); }
+                try {
+                    if (parentPid > 0 && !ParentAlive()) { lifetime.StopApplication(); return; }
+                    var imported = state.ImportLegacyCompanion(configuration["companion-site"]);
+                    if (state.ReadExternal() || imported) {
+                        var document = state.Document;
+                        connections.ReconcileGoals();
+                        connections.ImportExternalScene?.Invoke(document.DeepClone().AsObject());
+                        connections.NotifySceneChangedExternally(document.DeepClone().AsObject());
+                        await hub.Clients.All.SendAsync("scene", state.Wire(), stoppingToken);
+                        await hub.Clients.All.SendAsync("scenePreview", (object?)null, stoppingToken);
+                        await hub.Clients.All.SendAsync("spotifyConfig", connections.CardConfig(), stoppingToken);
+                        await connections.SendGoals(hub.Clients.All);
+                    }
+                    await SwitchForFocusedGame(stoppingToken);
+                    if (DateTimeOffset.UtcNow >= nextCompanion) { nextCompanion = DateTimeOffset.UtcNow.AddSeconds(15); await connections.CheckCompanionAsync(); }
+                } catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (Exception ex) { logger.LogDebug("Overlay feed tick failed: {Reason}", SafeReason(ex)); }
                 await Task.Delay(500, stoppingToken);
             }
         } catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
-        finally { try { await Task.WhenAll(twitchTask, spotifyTask); } catch (OperationCanceledException) { } }
+        finally {
+            childCts.Cancel();
+            try { await Task.WhenAll(twitchTask, spotifyTask); } catch (OperationCanceledException) { }
+        }
     }
 
     bool ParentAlive() { try { using var p = Process.GetProcessById(parentPid); return !p.HasExited; } catch { return false; } }
@@ -72,7 +80,7 @@ public sealed class Feeds(OverlayState state, Connections connections, IHubConte
         while (!ct.IsCancellationRequested) {
             try { await connections.PollSpotify(); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception ex) { logger.LogDebug("Spotify poll failed: {Reason}", SafeReason(ex)); connections.SetSpotifyStatus("Reconnecting"); }
+            catch (Exception ex) { logger.LogDebug("Spotify poll failed: {Reason}", SafeReason(ex)); if (connections.HasSpotifyToken) connections.SetSpotifyStatus("Reconnecting"); }
             try { await Task.Delay(1500, ct); } catch (OperationCanceledException) { break; }
         }
     }
@@ -81,28 +89,59 @@ public sealed class Feeds(OverlayState state, Connections connections, IHubConte
         var attempt = 0;
         var endpoint = new Uri("wss://eventsub.wss.twitch.tv/ws");
         var isMigration = false;
-        while (!ct.IsCancellationRequested && connections.TwitchConnected) {
-            try {
-                using var socket = new ClientWebSocket();
-                socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-                await socket.ConnectAsync(endpoint, ct);
-                var reconnect = await ReceiveSession(socket, isMigration, () => attempt = 0, ct);
-                isMigration = reconnect is not null;
-                endpoint = reconnect is null ? new Uri("wss://eventsub.wss.twitch.tv/ws") : CheckedReconnect(reconnect);
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception ex) { logger.LogDebug("Twitch EventSub reconnecting: {Reason}", SafeReason(ex)); connections.SetTwitchStatus("Reconnecting"); isMigration = false; endpoint = new Uri("wss://eventsub.wss.twitch.tv/ws"); }
-            attempt++;
-            var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(attempt, 6))));
-            try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { break; }
+        ClientWebSocket? migratingFrom = null;
+        try {
+            while (!ct.IsCancellationRequested && connections.TwitchConnected) {
+                ClientWebSocket? socket = null;
+                var handoff = false;
+                try {
+                    socket = new ClientWebSocket();
+                    socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+                    await socket.ConnectAsync(endpoint, ct);
+                    var reconnect = await ReceiveSession(socket, isMigration, () => {
+                        attempt = 0;
+                        if (migratingFrom is not null) {
+                            try { migratingFrom.Dispose(); } catch { }
+                            migratingFrom = null;
+                        }
+                    }, ct);
+                    if (reconnect is not null) {
+                        isMigration = true;
+                        endpoint = CheckedReconnect(reconnect);
+                        migratingFrom?.Dispose();
+                        migratingFrom = socket;
+                        handoff = true;
+                        continue; // Twitch requires immediate reconnect without backoff while old socket stays open.
+                    }
+                    isMigration = false;
+                    endpoint = new Uri("wss://eventsub.wss.twitch.tv/ws");
+                } catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+                catch (Exception ex) {
+                    logger.LogDebug("Twitch EventSub reconnecting: {Reason}", SafeReason(ex));
+                    if (connections.TwitchConnected) connections.SetTwitchStatus("Reconnecting");
+                    isMigration = false;
+                    endpoint = new Uri("wss://eventsub.wss.twitch.tv/ws");
+                    migratingFrom?.Dispose();
+                    migratingFrom = null;
+                } finally {
+                    if (!handoff) socket?.Dispose();
+                }
+                attempt++;
+                var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(attempt, 6))));
+                try { await Task.Delay(delay, ct); } catch (OperationCanceledException) { break; }
+            }
+        } finally {
+            migratingFrom?.Dispose();
         }
     }
 
     async Task<string?> ReceiveSession(ClientWebSocket socket, bool isMigration, Action welcomed, CancellationToken ct) {
-        using var buffer = new MemoryStream(); var timeoutSeconds = 15;
+        using var buffer = new MemoryStream();
+        var frame = new byte[8192];
+        var timeoutSeconds = 15;
         while (!ct.IsCancellationRequested && socket.State == WebSocketState.Open && connections.TwitchConnected) {
             using var receiveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             receiveCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds + 8));
-            var frame = new byte[8192];
             ValueWebSocketReceiveResult part;
             try { part = await socket.ReceiveAsync(frame.AsMemory(), receiveCts.Token); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException("Twitch EventSub keepalive timed out."); }
@@ -120,7 +159,6 @@ public sealed class Feeds(OverlayState state, Connections connections, IHubConte
                 } catch (JsonException) { }
                 var reconnect = await ProcessEventSub(bytes, isMigration, welcomed, ct);
                 if (reconnect is { Length: > 0 }) return reconnect;
-                timeoutSeconds = 15;
             }
         }
         return null;
@@ -159,8 +197,8 @@ public sealed class Feeds(OverlayState state, Connections connections, IHubConte
             case "channel.subscription.message":
                 var months = N("cumulative_months");
                 if(months<=1) break;
-                var subMessage = ev.TryGetProperty("message", out var msg) && msg.TryGetProperty("text", out var text) ? text.GetString() ?? "" : "";
-                await connections.PublishAlert(months > 1 ? "resub" : "sub", S("user_name"), months, subMessage, eventId); break;
+                var subMessage = ev.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.Object && msg.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() ?? "" : "";
+                await connections.PublishAlert("resub", S("user_name"), months, subMessage, eventId); break;
             case "channel.subscription.gift":
                 await connections.PublishAlert("gift", S("user_name"), Math.Max(1, N("total")), "", eventId); break;
             case "channel.cheer":

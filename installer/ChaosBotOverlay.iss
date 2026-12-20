@@ -40,9 +40,29 @@ VersionInfoDescription={#AppName} installer
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppNumericVersion}.0
 VersionInfoProductTextVersion={#AppVersion}
+#ifdef SignUninstaller
+SignTool=chaosbot
+SignedUninstaller=yes
+#endif
 
 [Tasks]
 Name: "portableobs"; Description: "Install into a portable OBS installation"; GroupDescription: "Installation location:"; Flags: unchecked
+
+[Dirs]
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\bin"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\bin\64bit"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\data"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\data\locale"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\data\site"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\data\runtime"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+Name: "{commonappdata}\obs-studio\plugins\chaosbot-overlay\data\licenses"; Permissions: admins-full system-full users-readexec; Check: not IsPortableInstall
+
+[InstallDelete]
+Type: filesandordirs; Name: "{code:GetPluginDataDir}\site\ui"
+Type: filesandordirs; Name: "{code:GetPluginDataDir}\site\editor"
+Type: filesandordirs; Name: "{code:GetPluginDataDir}\runtime"
+Type: files; Name: "{code:GetAlternatePluginBinary}"
 
 [Files]
 Source: "..\package\installer-stage\bin\64bit\chaosbot-overlay.dll"; DestDir: "{code:GetPluginBinaryDir}"; Flags: ignoreversion
@@ -84,10 +104,23 @@ end;
 
 function SelectedObsRoot: String;
 begin
-  if CommandLineObsRoot <> '' then
-    Result := RemoveBackslashUnlessRoot(CommandLineObsRoot)
+  if (ObsRootPage <> nil) and (ObsRootPage.Values[0] <> '') then
+    Result := RemoveBackslashUnlessRoot(ObsRootPage.Values[0])
   else
-    Result := RemoveBackslashUnlessRoot(ObsRootPage.Values[0]);
+    Result := RemoveBackslashUnlessRoot(CommandLineObsRoot);
+end;
+
+function GetAlternatePluginBinary(Param: String): String;
+begin
+  if IsPortableInstall then begin
+    if ObsMajorVersion >= 33 then
+      Result := SelectedObsRoot + '\obs-plugins\64bit\chaosbot-overlay.dll'
+    else
+      Result := SelectedObsRoot + '\plugins\chaosbot-overlay\chaosbot-overlay.dll';
+  end else if ObsMajorVersion >= 33 then
+    Result := ExpandConstant('{commonappdata}\obs-studio\plugins\chaosbot-overlay\bin\64bit\chaosbot-overlay.dll')
+  else
+    Result := ExpandConstant('{commonappdata}\obs-studio\plugins\chaosbot-overlay\chaosbot-overlay.dll');
 end;
 
 function GetPluginBinaryDir(Param: String): String;

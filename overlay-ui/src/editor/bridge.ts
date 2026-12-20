@@ -51,7 +51,8 @@ import { addDevImage } from '../shared/images';
 import { pluginEditor, pluginListen, pluginSend } from './pluginBridge';
 
 export type Incoming =
-  | { type: 'init'; body: { doc: unknown; chaosUrl: string; spotifyUrl: string; games?: unknown; category?: unknown; chaos?: unknown; imageBase?: unknown; follows?: unknown; plugin?: unknown } }
+  | { type: 'init'; body: { doc: unknown; revision?: unknown; chaosUrl: string; spotifyUrl: string; games?: unknown; category?: unknown; chaos?: unknown; imageBase?: unknown; follows?: unknown; plugin?: unknown } }
+  | { type: 'live'; body: { sceneId: unknown; revision?: unknown } }
   | { type: 'described'; body: { text: unknown } }
   | { type: 'describeFailed'; body: { text: unknown } }
   | { type: 'sources'; body: { chaosUrl: unknown; spotifyUrl: unknown; plugin: unknown } }

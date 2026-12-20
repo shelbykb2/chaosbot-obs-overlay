@@ -244,7 +244,8 @@ export function endGesture() {
 export function undo() {
   const prev = history.undo(state.doc);
   if (!prev) return;
-  state = { ...state, doc: prev };
+  const draft = state.draft && prev.scenes.some((s) => s.id === state.draft!.id) ? state.draft : null;
+  state = { ...state, doc: prev, draft };
   pruneSelection();
   sendCommit();
   emit();
@@ -253,7 +254,8 @@ export function undo() {
 export function redo() {
   const next = history.redo(state.doc);
   if (!next) return;
-  state = { ...state, doc: next };
+  const draft = state.draft && next.scenes.some((s) => s.id === state.draft!.id) ? state.draft : null;
+  state = { ...state, doc: next, draft };
   pruneSelection();
   sendCommit();
   emit();
@@ -261,11 +263,19 @@ export function redo() {
 
 /** A document from ChaosBot: replaces the one here, with no undo step. */
 export function receiveDoc(doc: Doc) {
-  if (gestureStart) gestureStart = null;
+  if (previewTimer) {
+    clearTimeout(previewTimer);
+    previewTimer = 0;
+  }
+  if (gestureStart) {
+    gestureStart = null;
+    send('endPreview');
+  }
   history.reset();
   // The canvas stays on its layout when another one goes live; it starts on the live one.
   const editingId = state.editingId && doc.scenes.some((s) => s.id === state.editingId) ? state.editingId : doc.activeSceneId;
-  state = { ...state, doc, editingId, loaded: true };
+  const draft = state.draft && doc.scenes.some((s) => s.id === state.draft!.id) ? state.draft : null;
+  state = { ...state, doc, editingId, draft, loaded: true, guides: [] };
   pruneSelection();
   emit();
 }
@@ -279,6 +289,16 @@ function pruneSelection() {
 export function editEl(doc: Doc, id: string, fn: (el: El) => void) {
   const el = sceneOf(doc).elements.find((e) => e.id === id);
   if (el) fn(el);
+}
+
+export function editElAnyScene(doc: Doc, id: string, fn: (el: El) => void) {
+  for (const s of doc.scenes) {
+    const el = s.elements.find((e) => e.id === id);
+    if (el) {
+      fn(el);
+      return;
+    }
+  }
 }
 
 export function select(ids: string[]) {

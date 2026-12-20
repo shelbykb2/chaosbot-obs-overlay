@@ -21,6 +21,10 @@ public static class DesignerTests {
             vault.SetMany(new(){["aiProvider"]="hosted",["tier"]="pro",["license"]="test-only-license",["fingerprint"]="test-fingerprint"});
             Check(await new Designer(vault,http).Generate(body)=="layout","Pro generation uses the hosted completion contract.");
             Check(handler.Url=="https://chaoscloud.shelbykb.dev/v1/complete"&&handler.License=="test-only-license"&&handler.Bearer=="","Hosted generation sends the signed license and no user API key.");
+            vault.Set("aiProvider","");
+            Check(await new Designer(vault,http).Generate(body)=="layout","Empty aiProvider defaults to hosted, matching Connections.Settings.");
+            Check(Designer.ExtractText("gemini",JsonNode.Parse("""{"candidates":[]}""")!)=="","Empty Gemini candidates array does not throw.");
+            Check(Designer.ExtractText("custom",JsonNode.Parse("""{"choices":[]}""")!)=="","Empty OpenAI-compatible choices array does not throw.");
         } finally{Directory.Delete(folder,true);}
     }
     static void Check(bool yes,string reason){if(!yes)throw new Exception(reason);}

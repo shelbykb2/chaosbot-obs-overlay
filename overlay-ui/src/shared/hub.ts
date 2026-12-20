@@ -14,7 +14,7 @@ import { HubState } from './hubState';
 export type HubHandlers = Record<string, (arg: any) => void>;
 
 // The hub also sends these to every page.
-const KNOWN = ['overlayConfig', 'chaos', 'nowPlaying', 'spotifyConfig', 'spectrum', 'scene', 'scenePreview', 'goal', 'chatHistory', 'chat', 'chatClear'];
+const KNOWN = ['overlayConfig', 'chaos', 'nowPlaying', 'spotifyConfig', 'spectrum', 'scene', 'scenePreview', 'goal', 'chatHistory', 'chat', 'chatClear', 'commandFeed'];
 
 interface SignalRConnection {
   state: string;
@@ -39,7 +39,13 @@ function loadSignalR(): Promise<SignalRGlobal> {
   loading ??= new Promise((resolve, reject) => {
     const s = document.createElement('script');
     s.src = '/chaos/signalr.min.js?v=8.0.0';
-    s.onload = () => (w.signalR ? resolve(w.signalR) : reject(new Error('signalR missing')));
+    s.onload = () => {
+      if (w.signalR) resolve(w.signalR);
+      else {
+        loading = null;
+        reject(new Error('signalR missing'));
+      }
+    };
     s.onerror = () => {
       loading = null;
       reject(new Error('signalr.min.js failed to load'));

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { clock } from '../shared/clock';
+import { clock, useClockAllowed } from '../shared/clock';
 import { param, useReducedMotion, useVisible } from '../shared/env';
 import { useHub } from '../shared/hub';
 import { extractPalette, fallbackPalette, withAccent, type Palette } from '../shared/palette';
@@ -21,6 +21,22 @@ const demoParam = param('demo') === '1';
 /** The fake player demo.ts puts on window once it has started. */
 function demoPlayer(): { setPlaying(on: boolean): void } | undefined {
   return (window as unknown as { spotifyDemo?: { setPlaying(on: boolean): void } }).spotifyDemo;
+}
+
+function readNowPlaying(raw: unknown, allowDataArt: boolean): NowPlaying | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const trackId = typeof o.trackId === 'string' ? o.trackId.trim() : '';
+  if (!trackId) return null;
+  const title = typeof o.title === 'string' ? o.title : '';
+  const artists = Array.isArray(o.artists) ? o.artists.filter((a): a is string => typeof a === 'string') : [];
+  const album = typeof o.album === 'string' ? o.album : '';
+  const rawArt = typeof o.artUrl === 'string' ? o.artUrl : '';
+  const artUrl =
+    rawArt.startsWith('/api/spotify/art?') || (allowDataArt && rawArt.startsWith('data:image/')) ? rawArt : null;
+  const progressMs = Math.max(0, Number(o.progressMs) || 0);
+  const durationMs = Math.max(1, Number(o.durationMs) || 1);
+  return { trackId, title, artists, album, artUrl, progressMs, durationMs, isPlaying: o.isPlaying === true };
 }
 
 async function loadTrack(np: NowPlaying): Promise<Palette> {
@@ -84,14 +100,14 @@ export function SpotifyOverlay(props: { config?: CardConfig | null; demo?: boole
 
   const handlers = useMemo(
     () => ({
-      nowPlaying(np: NowPlaying | null) {
-        if (np && np.trackId) {
-          const playing = !!np.isPlaying;
-          setAnchor({ ms: Math.max(0, +np.progressMs || 0), at: performance.now(), durationMs: Math.max(1, +np.durationMs || 1), playing });
+      nowPlaying(raw: unknown) {
+        const np = readNowPlaying(raw, demo);
+        if (np) {
+          setAnchor({ ms: np.progressMs, at: performance.now(), durationMs: np.durationMs, playing: np.isPlaying });
         } else {
           setAnchor((a) => ({ ...a, playing: false }));
         }
-        lifecycle.nowPlaying(np && np.trackId ? np : null);
+        lifecycle.nowPlaying(np);
       },
       spotifyConfig: (raw: unknown) => {
         const c = normaliseConfig(raw);
@@ -103,23 +119,31 @@ export function SpotifyOverlay(props: { config?: CardConfig | null; demo?: boole
         if (spectrum.push(frame)) clock.wake();
       },
     }),
-    [],
+    [demo],
   );
+
+  const playingRef = useRef(props.playing);
+  playingRef.current = props.playing;
 
   useHub(handlers, !demo);
   useEffect(() => {
     if (!demo) return;
+    let cancelled = false;
     let stop = () => {};
     import('./demo').then((m) => {
+      if (cancelled) return;
       stop = m.startDemo(handlers);
-      if (props.playing === false) demoPlayer()?.setPlaying(false);
+      if (playingRef.current === false) demoPlayer()?.setPlaying(false);
     });
-    return () => stop();
-  }, []);
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [demo, handlers]);
   // The editor's Preview button. A paused sample leaves after the grace period, as in OBS.
   useEffect(() => {
     if (demo && props.playing !== undefined) demoPlayer()?.setPlaying(props.playing);
-  }, [props.playing]);
+  }, [demo, props.playing]);
 
   const enabled = !!cfg?.enabled;
   const { current, shown, mounted, leaving } = life;
@@ -128,9 +152,9 @@ export function SpotifyOverlay(props: { config?: CardConfig | null; demo?: boole
   const run = enabled && mounted && visible && !reduced;
   /** Music is playing into it. */
   const live = run && shown && anchor.playing;
+  useClockAllowed(run);
   useEffect(() => {
     takeFrames.current = live && viz !== 'none';
-    clock.setAllowed(run);
     if (live) clock.wake();
     if (!run) spectrum.reset();
   }, [live, run, viz]);

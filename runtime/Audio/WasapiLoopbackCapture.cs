@@ -333,7 +333,13 @@ internal sealed unsafe partial class WasapiLoopbackCapture : ISpectrumCapture
             var channels = *(ushort*)(fmt + 2);
             var rate = *(int*)(fmt + 4);
             var bits = *(ushort*)(fmt + 14);
-            var sub = tag == 0xFFFE ? *(Guid*)(fmt + 24) : Guid.Empty;
+            var cbSize = *(ushort*)(fmt + 16);
+            if (channels == 0 || rate <= 0)
+            {
+                throw new NotSupportedException($"Unsupported mix format ({channels} ch, {rate} Hz).");
+            }
+
+            var sub = tag == 0xFFFE && cbSize >= 22 ? *(Guid*)(fmt + 24) : Guid.Empty;
             var layout = PcmMono.LayoutOf(tag, bits, sub)
                 ?? throw new NotSupportedException($"Unsupported mix format (tag {tag}, {bits} bits).");
 
@@ -428,17 +434,20 @@ internal sealed unsafe partial class WasapiLoopbackCapture : ISpectrumCapture
             try
             {
                 var count = (int)Math.Min(frames, (uint)mono.Length);
-                if ((flags & BufferFlagsSilent) != 0)
+                if (count > 0)
                 {
-                    Array.Clear(mono, 0, count);
-                }
-                else
-                {
-                    var bytes = new ReadOnlySpan<byte>(data, count * channels * PcmMono.BytesPerSample(layout));
-                    count = PcmMono.Downmix(bytes, channels, layout, mono);
-                }
+                    if ((flags & BufferFlagsSilent) != 0 || data == null)
+                    {
+                        Array.Clear(mono, 0, count);
+                    }
+                    else
+                    {
+                        var bytes = new ReadOnlySpan<byte>(data, count * channels * PcmMono.BytesPerSample(layout));
+                        count = PcmMono.Downmix(bytes, channels, layout, mono);
+                    }
 
-                sink(mono.AsSpan(0, count), rate);
+                    sink(mono.AsSpan(0, count), rate);
+                }
             }
             finally
             {
@@ -466,9 +475,9 @@ internal sealed unsafe partial class WasapiLoopbackCapture : ISpectrumCapture
                 Volatile.Write(ref _wantedId, id);
             }
         }
-        catch (COMException)
+        catch (Exception)
         {
-            // No default device for a moment; the next look tries again.
+            // No default device or transient Windows/COM error; the next look tries again.
         }
         finally
         {

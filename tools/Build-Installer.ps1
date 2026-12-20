@@ -122,7 +122,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $site 'editor\index.html') -PathType
 }
 
 if (-not $SkipRuntimePublish) {
-    Invoke-Native 'dotnet.exe' @('publish', (Join-Path $repo 'runtime\OverlayRuntime.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:PublishSingleFile=false', '-o', $runtimeOutput)
+    Invoke-Native 'dotnet.exe' @('publish', (Join-Path $repo 'runtime\OverlayRuntime.csproj'), '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:PublishSingleFile=false', "-p:Version=$numericVersion", "-p:InformationalVersion=$Version", '-o', $runtimeOutput)
 }
 foreach ($requiredRuntimeFile in @('ChaosBot.Overlay.Runtime.exe', 'ChaosBot.Overlay.Runtime.dll', 'ChaosBot.Overlay.Runtime.deps.json', 'ChaosBot.Overlay.Runtime.runtimeconfig.json')) {
     if (-not (Test-Path -LiteralPath (Join-Path $runtimeOutput $requiredRuntimeFile) -PathType Leaf)) {
@@ -149,7 +149,14 @@ Copy-Item -Path (Join-Path $runtimeOutput '*') -Destination (Join-Path $pluginDa
 
 $iscc = Get-InnoCompiler
 $iss = Join-Path $repo 'installer\ChaosBotOverlay.iss'
-Invoke-Native $iscc @('/Qp', "/DAppVersion=$Version", "/DAppNumericVersion=$numericVersion", "/O$output", $iss)
+$isccArgs = @('/Qp', "/DAppVersion=$Version", "/DAppNumericVersion=$numericVersion", "/O$output")
+if ($Sign) {
+    $signer = Join-Path $PSScriptRoot 'Sign-Authenticode.ps1'
+    $isccArgs += "/Schaosbot=powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$signer`" -Files `$f"
+    $isccArgs += '/DSignUninstaller=1'
+}
+$isccArgs += $iss
+Invoke-Native $iscc $isccArgs
 $installer = Join-Path $output 'ChaosBot-OBS-Overlay-Setup.exe'
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf) -or (Get-Item -LiteralPath $installer).Length -lt 1000000) {
     throw 'Inno Setup did not produce the expected installer executable.'

@@ -132,6 +132,7 @@ SyncReply handle_sync(const QByteArray &method, const QByteArray &raw_path, cons
 		return plain(500, "Could not write the file.");
 	}
 	if (!f.commit()) return plain(500, "Could not save the file.");
+	g_hashes.remove(QDir::cleanPath(file));
 	return empty(204);
 }
 } // namespace overlay

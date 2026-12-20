@@ -8,6 +8,8 @@ public static class AudioTests {
     public static void Run() {
         PcmLayoutsDownmixToMono();
         AnalyzerPlacesTonesInTheirBands();
+        PinkNoiseTiltPreservesTrebleAgainstBass();
+        DefaultDeviceWatchRefCountsComLifetime();
         KickAfterQuietProducesABeat();
         StableAndHighFrequencyAudioDoNotCreateKicks();
         CaptureRequiresAPlayingInterestedVisualizer();
@@ -70,6 +72,34 @@ public static class AudioTests {
         }
     }
 
+    static void PinkNoiseTiltPreservesTrebleAgainstBass() {
+        const int rate = 48000;
+        var analyzer = new SpectrumAnalyzer();
+        var samples = new float[rate / 2];
+        // Bass at 100 Hz (0.6) + treble at 6400 Hz (6 octaves up, ~18 dB quieter = 0.075, like real music).
+        for (var i = 0; i < samples.Length; i++) {
+            samples[i] = 0.6f * (float)Math.Sin(2 * Math.PI * 100 * i / rate)
+                + 0.075f * (float)Math.Sin(2 * Math.PI * 6400 * i / rate);
+        }
+        analyzer.Push(samples, rate);
+        var frame = new byte[SpectrumAnalyzer.FrameBytes];
+        Require(analyzer.TryWriteFrame(frame), "Multi-tone audio produces a spectrum frame.");
+        var edges = SpectrumAnalyzer.BandEdgesHz(rate);
+        var trebleBand = Array.FindIndex(edges, 0, edges.Length - 1, edge => 6400 >= edge && 6400 < edges[Array.IndexOf(edges, edge) + 1]);
+        Require(trebleBand >= 0 && frame[trebleBand] >= 120,
+            $"Positive pink-noise tilt keeps treble visible alongside loud bass (band {trebleBand} held {frame[trebleBand]}).");
+    }
+
+    static void DefaultDeviceWatchRefCountsComLifetime() {
+        var watch = new DefaultDeviceWatch();
+        var hr = watch.CallQueryInterface(new Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), out var queried);
+        Require(hr == 0 && queried == watch.ComPointer, "DefaultDeviceWatch answers IMMNotificationClient QueryInterface.");
+        Require(watch.CallDefaultDeviceChanged(0, 0) == 0 && watch.Changed, "Default playback change flips Changed.");
+        // Owner Dispose decrements refcount from 2 to 1; Windows's trailing Release frees at 0 without crashing.
+        watch.Dispose();
+        Require(watch.CallRelease(queried) == 0, "Final COM Release drops refcount to zero cleanly.");
+    }
+
     static void KickAfterQuietProducesABeat() {
         const int rate = 48000;
         var analyzer = new SpectrumAnalyzer();
@@ -93,7 +123,7 @@ public static class AudioTests {
         var steadyDetector = new KickDetector();
         var mixedDetector = new KickDetector();
         var steady = new float[hop];
-        var noise = new float[hop];
+        var mixed = new float[hop];
         var random = new Random(417);
         float previousInput = 0, previousHighPass = 0;
         var steadyBeats = 0;
@@ -106,11 +136,10 @@ public static class AudioTests {
                 var highPass = 0.52f * (previousHighPass + white - previousInput);
                 previousInput = white;
                 previousHighPass = highPass;
-                noise[i] = 0.2f * highPass;
+                mixed[i] = steady[i] + (0.2f * highPass);
             }
             steadyDetector.Push(steady, rate);
-            mixedDetector.Push(steady, rate);
-            mixedDetector.Push(noise, rate);
+            mixedDetector.Push(mixed, rate);
             var steadyBeat = steadyDetector.TakeBeat();
             var mixedBeat = mixedDetector.TakeBeat();
             if (block >= 100) {

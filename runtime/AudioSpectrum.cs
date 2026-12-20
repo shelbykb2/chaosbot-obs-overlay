@@ -51,35 +51,38 @@ public sealed class AudioSpectrum : BackgroundService {
 
         var captureActive = false;
         var failures = 0;
-        var nextGateCheck = DateTimeOffset.MinValue;
-        var nextFrame = DateTimeOffset.MinValue;
+        var nextGateCheckMs = 0L;
+        var nextFrameMs = 0L;
+        var gatePollMs = (long)GatePoll.TotalMilliseconds;
+        var frameIntervalMs = FrameInterval.TotalMilliseconds;
         try {
             while (!stoppingToken.IsCancellationRequested) {
                 try {
-                    var now = DateTimeOffset.UtcNow;
-                    if (now >= nextGateCheck) {
-                        nextGateCheck = now + GatePoll;
+                    var nowMs = Environment.TickCount64;
+                    if (nowMs >= nextGateCheckMs) {
+                        nextGateCheckMs = nowMs + gatePollMs;
                         var hasInterestedClient = TryInterestedClients(out var pageSpotify);
                         var pageSourceVisible = pageSpotify && HasConfiguredCardVisualizer();
                         var sceneSourceVisible = HasActiveSceneVisualizer();
                         var shouldCapture = ShouldCapture(hasInterestedClient, IsPlaying(), sceneSourceVisible, pageSourceVisible);
-                        if (shouldCapture != captureActive) {
-                            if (shouldCapture) {
-                                analyzer.Reset();
-                                capture.Start(analyzer.Push);
-                                captureActive = true;
-                                logger.LogDebug("Spotify spectrum capture started on {Device}.", capture.ListeningTo);
-                            } else {
-                                capture.Stop();
-                                analyzer.Reset();
-                                captureActive = false;
-                            }
+                        var running = capture.IsRunning;
+                        if (shouldCapture && !running) {
+                            analyzer.Reset();
+                            capture.Start(analyzer.Push);
+                            captureActive = capture.IsRunning;
+                            logger.LogDebug("Spotify spectrum capture started on {Device}.", capture.ListeningTo);
+                        } else if (!shouldCapture && (captureActive || running)) {
+                            capture.Stop();
+                            analyzer.Reset();
+                            captureActive = capture.IsRunning;
+                        } else {
+                            captureActive = running;
                         }
                     }
 
-                    now = DateTimeOffset.UtcNow;
-                    if (captureActive && now >= nextFrame) {
-                        nextFrame = now + FrameInterval;
+                    nowMs = Environment.TickCount64;
+                    if (captureActive && nowMs >= nextFrameMs) {
+                        nextFrameMs = nowMs + (long)Math.Round(frameIntervalMs);
                         if (analyzer.TryWriteFrame(frame)) {
                             var ids = InterestedIds();
                             if (ids.Length != 0) await hub.Clients.Clients(ids).SendAsync("spectrum", frame.ToArray(), stoppingToken);
@@ -96,10 +99,10 @@ public sealed class AudioSpectrum : BackgroundService {
                     logger.LogWarning(ex, "Spotify spectrum service failed; retrying after a short delay.");
                     try { capture.Stop(); }
                     catch (Exception stopError) { logger.LogDebug(stopError, "Spotify spectrum capture cleanup will retry."); }
-                    captureActive = false;
+                    captureActive = capture.IsRunning;
                     analyzer.Reset();
                     await Task.Delay(TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, failures - 1))), stoppingToken);
-                    nextGateCheck = DateTimeOffset.MinValue;
+                    nextGateCheckMs = 0;
                 }
             }
         } finally {

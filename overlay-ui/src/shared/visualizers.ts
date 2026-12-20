@@ -61,6 +61,8 @@ function sample(a: Float32Array, pos: number) {
 export class VizPainter {
   private key = '';
   private grads: Record<string, CanvasGradient> = {};
+  private waveXs = new Float32Array(40);
+  private waveYs = new Float32Array(40);
 
   private gradient(ctx: CanvasRenderingContext2D, name: string, make: () => CanvasGradient) {
     return (this.grads[name] ??= make());
@@ -110,10 +112,11 @@ export class VizPainter {
     ctx.fill();
     // The beat: the bars flash towards white, strongest at the top.
     if (s.kick > 0.02) {
-      ctx.globalAlpha *= s.kick * 0.45;
+      const prevAlpha = ctx.globalAlpha;
+      ctx.globalAlpha = prevAlpha * s.kick * 0.45;
       ctx.fillStyle = '#fff';
       ctx.fill();
-      ctx.globalAlpha /= s.kick * 0.45;
+      ctx.globalAlpha = prevAlpha;
     }
     // Peak caps fall under gravity a moment after each high.
     ctx.fillStyle = `rgba(${c.vibHiRgb}, 0.95)`;
@@ -152,10 +155,11 @@ export class VizPainter {
     ctx.fillStyle = g;
     ctx.fill();
     if (s.kick > 0.02) {
-      ctx.globalAlpha *= s.kick * 0.5;
+      const prevAlpha = ctx.globalAlpha;
+      ctx.globalAlpha = prevAlpha * s.kick * 0.5;
       ctx.fillStyle = '#fff';
       ctx.fill();
-      ctx.globalAlpha /= s.kick * 0.5;
+      ctx.globalAlpha = prevAlpha;
     }
     // The centre line swells on the beat.
     const lw = 1 + s.kick * 2;
@@ -212,9 +216,9 @@ export class VizPainter {
   // ------------------------------------------------------------ smooth filled wave
 
   private wave(ctx: CanvasRenderingContext2D, b: Box, s: Spectrum, c: VizColors) {
-    const n = 40;
-    const xs = new Float32Array(n);
-    const ys = new Float32Array(n);
+    const n = this.waveXs.length;
+    const xs = this.waveXs;
+    const ys = this.waveYs;
     const base = b.y + b.h;
     const room = b.h - 3;
     for (let i = 0; i < n; i++) {

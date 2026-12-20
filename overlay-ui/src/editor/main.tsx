@@ -39,6 +39,14 @@ listen((m) => {
       if (d) receiveDoc(d);
       break;
     }
+    case 'live': {
+      const sceneId = typeof m.body.sceneId === 'string' ? m.body.sceneId : '';
+      const st = get();
+      if (sceneId && st.doc.scenes.some((s) => s.id === sceneId) && st.doc.activeSceneId !== sceneId) {
+        set({ doc: { ...st.doc, activeSceneId: sceneId } });
+      }
+      break;
+    }
     case 'imageAdded': {
       const name = String(m.body.name ?? '');
       const file = m.body.file;
@@ -77,7 +85,10 @@ listen((m) => {
       toast(String(m.body.text ?? 'That change could not be saved.'));
       break;
     case 'still': {
-      const src = typeof m.body.src === 'string' && m.body.src.startsWith('data:image/') ? m.body.src : null;
+      const src =
+        typeof m.body.src === 'string' && (m.body.src.startsWith('data:image/') || m.body.src.startsWith('blob:'))
+          ? m.body.src
+          : null;
       const live = m.body.live === true;
       // A live frame that arrives after the streamer froze the picture is dropped.
       if (live && !get().mirror) break;
@@ -134,11 +145,11 @@ function readChaos(raw: unknown): Chaos | null {
 
 function typing(t: EventTarget | null) {
   const el = t as HTMLElement | null;
-  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+  return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
 }
 
 window.addEventListener('keydown', (e) => {
-  if (!get().loaded || typing(e.target)) return;
+  if (!get().loaded || typing(e.target) || document.querySelector('[role="dialog"]')) return;
   const ctrl = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   const sel = get().sel;

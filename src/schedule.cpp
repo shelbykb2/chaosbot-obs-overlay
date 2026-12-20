@@ -15,6 +15,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -53,25 +55,47 @@ void keep_one(DWORD pid)
 	CloseHandle(process);
 }
 
-// Returns how many browser source processes were running.
+bool is_descendant_of(DWORD pid, DWORD ancestor, const std::unordered_map<DWORD, DWORD> &parents)
+{
+	DWORD cur = pid;
+	for (int depth = 0; depth < 16; ++depth) {
+		auto it = parents.find(cur);
+		if (it == parents.end() || it->second == 0 || it->second == cur) return false;
+		if (it->second == ancestor) return true;
+		cur = it->second;
+	}
+	return false;
+}
+
+// Returns how many browser source processes belonging to this OBS instance were running.
 int keep_browsers()
 {
 	HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snap == INVALID_HANDLE_VALUE)
 		return 0;
 
-	int found = 0;
+	const DWORD self = GetCurrentProcessId();
+	std::unordered_map<DWORD, DWORD> parents;
+	std::vector<DWORD> candidates;
 	PROCESSENTRY32W entry = {};
 	entry.dwSize = sizeof(entry);
 	if (Process32FirstW(snap, &entry)) {
 		do {
+			parents.emplace(entry.th32ProcessID, entry.th32ParentProcessID);
 			if (_wcsicmp(entry.szExeFile, L"obs-browser-page.exe") == 0) {
-				keep_one(entry.th32ProcessID);
-				++found;
+				candidates.push_back(entry.th32ProcessID);
 			}
 		} while (Process32NextW(snap, &entry));
 	}
 	CloseHandle(snap);
+
+	int found = 0;
+	for (DWORD pid : candidates) {
+		if (is_descendant_of(pid, self, parents)) {
+			keep_one(pid);
+			++found;
+		}
+	}
 	return found;
 }
 

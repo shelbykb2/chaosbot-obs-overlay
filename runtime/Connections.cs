@@ -36,11 +36,11 @@ public sealed class Connections {
     string? twitchDeviceCode;
     DateTimeOffset twitchDeviceNext = DateTimeOffset.MinValue, twitchDeviceExpires = DateTimeOffset.MinValue;
     int twitchDeviceInterval = 5;
-    DateTimeOffset twitchTokenExpires = DateTimeOffset.MinValue;
-    DateTimeOffset spotifyTokenExpires = DateTimeOffset.MinValue;
     bool twitchFeedWarning;
+    readonly SemaphoreSlim spotifyPollGate = new(1, 1);
+    DateTimeOffset spotifyRetryAfter = DateTimeOffset.MinValue;
+    CancellationTokenSource? chaosConnectCts;
     JsonObject? category, nowPlaying;
-    string lastSpotifyTrack = "";
     string spotifyArtUrl = "";
     string goalFile => Path.Combine(state.Site, "overlay", "goals.json");
     bool companionOnline;
@@ -64,8 +64,7 @@ public sealed class Connections {
             companion = companionOnline,
             twitch = new { connected = TwitchConnected, status = twitchStatus, name = twitchLogin },
             spotify = new { connected = spotifyStatus == "Connected", status = spotifyStatus },
-            chaosbot = new { connected = companionOnline, status = companionStatus,
-                tier = vault.Get("tier"), email = vault.Get("email") }
+            chaosbot = new { connected = companionOnline, status = companionStatus }
         };
     }
 
@@ -74,7 +73,7 @@ public sealed class Connections {
             aiProvider = vault.Get("aiProvider") is {Length:>0} provider ? provider : "hosted", apiKey = vault.Get("apiKey").Length == 0 ? "" : "••••••••",
             hasApiKey = vault.Get("apiKey").Length != 0, model = vault.Get("model"), baseUrl = vault.Get("baseUrl"),
             spotifyClientId = vault.Get("spotifyClientId"), twitchClientId = TwitchClientId,
-            hasChaosBotLicense = vault.Get("license").Length != 0, chaosBotTier = vault.Get("tier")
+            hasChaosBotLicense = vault.Get("license").Length != 0, chaosBotTier = vault.Get("tier"), chaosBotEmail = vault.Get("email")
         };
     }
 
@@ -110,13 +109,15 @@ public sealed class Connections {
                 await hub.Clients.All.SendAsync("chatHistory", new { lines = Array.Empty<object>() });
                 break;
             case "spotify":
-                lock (gate) { spotifyGeneration++; }
+                lock (gate) { spotifyGeneration++; spotifyRetryAfter = DateTimeOffset.MinValue; }
                 vault.SetMany(new() { ["spotifyAccessToken"] = "", ["spotifyRefreshToken"] = "", ["spotifyTokenExpiry"] = "" });
-                lock (gate) { spotifyStatus = "Disconnected"; nowPlaying = null; lastSpotifyTrack = ""; spotifyArtUrl = ""; spotifyState = ""; spotifyVerifier = ""; }
+                lock (gate) { spotifyStatus = "Disconnected"; nowPlaying = null; spotifyArtUrl = ""; spotifyState = ""; spotifyVerifier = ""; }
                 await hub.Clients.All.SendAsync("nowPlaying", (object?)null);
                 break;
             case "chaosbot":
-                lock (gate) { chaosGeneration++; }
+                CancellationTokenSource? pendingChaos;
+                lock (gate) { chaosGeneration++; pendingChaos = chaosConnectCts; chaosConnectCts = null; }
+                try { pendingChaos?.Cancel(); } catch { }
                 vault.SetMany(new() { ["license"] = "", ["fingerprint"] = "", ["tier"] = "", ["email"] = "" });
                 lock (gate) companionStatus = "Not connected";
                 break;
@@ -124,38 +125,52 @@ public sealed class Connections {
         }
     }
 
-    public async Task<object> Connect(string provider) {
+    public async Task<object> Connect(string provider, CancellationToken ct = default) {
         switch (provider.Trim().ToLowerInvariant()) {
             case "twitch": return await StartTwitchDeviceGrant();
             case "spotify": return await StartSpotifyAuthorization();
-            case "chaosbot": return await ConnectChaosBot();
+            case "chaosbot": return await ConnectChaosBot(ct);
             default: throw new InvalidDataException("Unknown connection.");
         }
     }
 
     async Task<object> StartTwitchDeviceGrant() {
         var id = RequiredClientId("twitchClientId", "Twitch");
-        using var res = await http.PostAsync($"{TwitchAuth}/device", new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = id, ["scopes"] = "moderator:read:followers moderator:read:chat channel:read:subscriptions bits:read user:read:chat channel:read:redemptions" }));
+        using var res = await http.PostAsync($"{TwitchAuth}/device", new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = id, ["scopes"] = "moderator:read:followers channel:read:subscriptions bits:read user:read:chat channel:read:redemptions" }));
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
         if (!res.IsSuccessStatusCode) throw new InvalidOperationException("Twitch could not start sign in. Check the public client ID.");
         var root = doc.RootElement; var device = root.GetProperty("device_code").GetString()!; var url = root.GetProperty("verification_uri").GetString()!; var code = root.GetProperty("user_code").GetString()!;
-        lock (gate) { twitchGeneration++; twitchDeviceCode = device; twitchFeedWarning = false; twitchDeviceInterval = Math.Clamp(root.TryGetProperty("interval", out var iv) ? iv.GetInt32() : 5, 2, 30); twitchDeviceNext = DateTimeOffset.UtcNow; twitchDeviceExpires = DateTimeOffset.UtcNow.AddSeconds(root.GetProperty("expires_in").GetInt32()); twitchStatus = "Waiting for sign in"; }
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var verifyUri) || verifyUri.Scheme != Uri.UriSchemeHttps || verifyUri.Host is not ("www.twitch.tv" or "id.twitch.tv"))
+            throw new InvalidOperationException("Twitch returned an unexpected sign-in address.");
+        var interval = Math.Clamp(root.TryGetProperty("interval", out var iv) && iv.TryGetInt32(out var ivVal) ? ivVal : 5, 2, 30);
+        var expiresIn = root.TryGetProperty("expires_in", out var ex) && ex.TryGetInt32(out var exVal) ? Math.Clamp(exVal, 30, 3600) : 1800;
+        lock (gate) { twitchGeneration++; twitchDeviceCode = device; twitchFeedWarning = false; twitchDeviceInterval = interval; twitchDeviceNext = DateTimeOffset.UtcNow.AddSeconds(interval); twitchDeviceExpires = DateTimeOffset.UtcNow.AddSeconds(expiresIn); twitchStatus = "Waiting for sign in"; }
         OpenBrowser(url);
         return new { url, code };
     }
 
     public async Task PollTwitchAuthorization() {
-        string? device; int interval; long generation; lock (gate) { device = twitchDeviceCode; interval = twitchDeviceInterval; generation = twitchGeneration; if (device is null || DateTimeOffset.UtcNow < twitchDeviceNext) return; twitchDeviceNext = DateTimeOffset.UtcNow.AddSeconds(interval); }
-        if (DateTimeOffset.UtcNow >= twitchDeviceExpires) { lock (gate) { twitchDeviceCode = null; twitchStatus = "Sign in expired"; } return; }
+        string? device; int interval; long generation; DateTimeOffset expires;
+        lock (gate) {
+            device = twitchDeviceCode; interval = twitchDeviceInterval; generation = twitchGeneration; expires = twitchDeviceExpires;
+            if (device is null || DateTimeOffset.UtcNow < twitchDeviceNext) return;
+            twitchDeviceNext = DateTimeOffset.UtcNow.AddSeconds(interval);
+        }
+        if (DateTimeOffset.UtcNow >= expires) {
+            lock (gate) { if (generation == twitchGeneration && twitchDeviceCode == device) { twitchDeviceCode = null; twitchStatus = "Sign in expired"; } }
+            return;
+        }
         var id = RequiredClientId("twitchClientId", "Twitch");
         using var response = await http.PostAsync($"{TwitchAuth}/token", new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = id, ["device_code"] = device!, ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code" }));
         var body = await response.Content.ReadAsStringAsync();
         using var doc = JsonDocument.Parse(body);
         if (!response.IsSuccessStatusCode) {
-            var err = doc.RootElement.TryGetProperty("error", out var e) ? e.GetString() : "";
+            var err = doc.RootElement.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() :
+                doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() : "";
             if (err == "authorization_pending") return;
-            if (err == "slow_down") { lock (gate) twitchDeviceInterval = Math.Min(30, twitchDeviceInterval + 5); return; }
-            lock (gate) { twitchDeviceCode = null; twitchStatus = "Sign in failed"; } return;
+            if (err == "slow_down") { lock (gate) if (generation == twitchGeneration && twitchDeviceCode == device) twitchDeviceInterval = Math.Min(30, twitchDeviceInterval + 5); return; }
+            lock (gate) { if (generation == twitchGeneration && twitchDeviceCode == device) { twitchDeviceCode = null; twitchStatus = "Sign in failed"; } }
+            return;
         }
         var root = doc.RootElement;
         lock (gate) { if (generation != twitchGeneration || twitchDeviceCode != device) return; StoreTwitchToken(root); twitchDeviceCode = null; twitchStatus = "Checking account"; }
@@ -195,26 +210,41 @@ public sealed class Connections {
         await PollSpotify();
     }
 
-    async Task<object> ConnectChaosBot() {
+    async Task<object> ConnectChaosBot(CancellationToken ct) {
         var redirect = "http://127.0.0.1:5006/auth/chaosbot/callback"; var fingerprint = HardwareFingerprint.Compute(); var legacy = HardwareFingerprint.ComputeLegacy();
-        var stateValue = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)); var listener = new HttpListener(); listener.Prefixes.Add("http://127.0.0.1:5006/");
-        try { listener.Start(); } catch (HttpListenerException) { throw new InvalidOperationException("Port 5006 is busy. Close the other ChaosBot sign in and try again."); }
-        long generation; lock (gate) { generation = ++chaosGeneration; companionStatus = "Waiting for sign in"; }
+        var stateValue = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        CancellationTokenSource? previous;
+        var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        attemptCts.CancelAfter(TimeSpan.FromMinutes(10));
+        long generation;
+        lock (gate) { previous = chaosConnectCts; chaosConnectCts = attemptCts; generation = ++chaosGeneration; companionStatus = "Waiting for sign in"; }
+        try { previous?.Cancel(); } catch { }
+        using var listener = new HttpListener(); listener.Prefixes.Add("http://127.0.0.1:5006/");
+        try { listener.Start(); } catch (HttpListenerException) {
+            lock (gate) { if (ReferenceEquals(chaosConnectCts, attemptCts)) chaosConnectCts = null; if (generation == chaosGeneration) companionStatus = "Sign in failed"; }
+            attemptCts.Dispose();
+            throw new InvalidOperationException("Port 5006 is busy. Close the other ChaosBot sign in and try again.");
+        }
+        using var stopOnCancel = attemptCts.Token.Register(() => { try { listener.Stop(); } catch { } });
         try {
             var url = "https://chaosbot.shelbykb.dev/desktop/connect?redirect_uri=" + Uri.EscapeDataString(redirect) + "&state=" + Uri.EscapeDataString(stateValue) + "&fingerprint=" + Uri.EscapeDataString(fingerprint);
             OpenBrowser(url);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-            var code = await WaitForChaosCode(listener, stateValue, timeout.Token);
+            var code = await WaitForChaosCode(listener, stateValue, attemptCts.Token);
             var form = new Dictionary<string, string> { ["code"] = code, ["state"] = stateValue, ["fingerprint"] = fingerprint, ["legacy_fingerprint"] = legacy };
+            // chaosbot-web checks twitch_token with Twitch to verify free-trial eligibility and never stores it.
             if (vault.Get("twitchAccessToken") is { Length: > 0 } twitchToken) form["twitch_token"] = twitchToken;
-            using var response = await http.PostAsync("https://chaosbot.shelbykb.dev/api/desktop/exchange", new FormUrlEncodedContent(form));
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync()); var root = doc.RootElement;
+            using var response = await http.PostAsync("https://chaosbot.shelbykb.dev/api/desktop/exchange", new FormUrlEncodedContent(form), attemptCts.Token);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(attemptCts.Token)); var root = doc.RootElement;
             if (!response.IsSuccessStatusCode || !root.TryGetProperty("ok", out var ok) || !ok.GetBoolean()) throw new InvalidOperationException(root.TryGetProperty("error", out var err) ? err.GetString() : "ChaosBot account sign in failed.");
-            var tier = root.TryGetProperty("tier", out var t) ? t.GetString() ?? "pro" : "pro";
+            var tier = root.TryGetProperty("tier", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() ?? "free" : "free";
             lock (gate) { if (generation != chaosGeneration) throw new InvalidDataException("ChaosBot sign in was replaced. Connect again."); vault.SetMany(new() { ["license"] = root.GetProperty("license").GetString()!, ["fingerprint"] = fingerprint, ["tier"] = tier, ["email"] = root.TryGetProperty("email", out var em) ? em.GetString() ?? "" : "" }); companionStatus = "Connected"; }
             return new { connected = true, tier };
         } catch { lock (gate) if (generation == chaosGeneration) companionStatus = "Sign in failed"; throw; }
-        finally { listener.Close(); }
+        finally {
+            try { listener.Close(); } catch { }
+            lock (gate) { if (ReferenceEquals(chaosConnectCts, attemptCts)) chaosConnectCts = null; }
+            attemptCts.Dispose();
+        }
     }
 
     static async Task<string> WaitForChaosCode(HttpListener listener, string expectedState, CancellationToken ct) {
@@ -227,13 +257,17 @@ public sealed class Connections {
             var code = ctx.Request.QueryString["code"]; var got = ctx.Request.QueryString["state"] ?? "";
             var valid = code?.Length is > 0 and < 4096 && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(expectedState), Encoding.UTF8.GetBytes(got));
             var body = Encoding.UTF8.GetBytes(valid ? "<title>Connected</title><p>You can close this tab and return to ChaosBot.</p>" : "<title>Sign in failed</title><p>Return to ChaosBot and try again.</p>");
+            ctx.Response.StatusCode = valid ? 200 : 400;
             ctx.Response.ContentType = "text/html; charset=utf-8"; ctx.Response.ContentLength64 = body.Length; await ctx.Response.OutputStream.WriteAsync(body, ct); ctx.Response.Close();
-            if (!valid) throw new InvalidDataException("ChaosBot sign in callback was invalid.");
+            if (!valid) continue;
             return code!;
         }
     }
 
-    static void OpenBrowser(string url) { try { Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden }); } catch { /* The returned URL remains available to the UI. */ } }
+    static void OpenBrowser(string url) {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps) return;
+        try { Process.Start(new ProcessStartInfo { FileName = uri.AbsoluteUri, UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden }); } catch { /* The returned URL remains available to the UI. */ }
+    }
     string RequiredClientId(string key, string provider) => (key == "twitchClientId" ? TwitchClientId : vault.Get(key).Trim()) is { Length: > 0 } value ? value : throw new InvalidDataException($"Add your {provider} public app client ID in Connections first.");
     static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     static string Query(Dictionary<string, string> values) => string.Join("&", values.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
@@ -242,20 +276,25 @@ public sealed class Connections {
         var expiry = DateTimeOffset.UtcNow.AddSeconds(root.TryGetProperty("expires_in", out var e) ? Math.Max(60, e.GetInt32()) : 3600);
         var changes = new Dictionary<string, string> { ["twitchAccessToken"] = root.GetProperty("access_token").GetString()!, ["twitchTokenExpiry"] = expiry.ToUnixTimeSeconds().ToString() };
         if (root.TryGetProperty("refresh_token", out var r)) changes["twitchRefreshToken"] = r.GetString() ?? "";
-        vault.SetMany(changes); lock (gate) twitchTokenExpires = expiry;
+        vault.SetMany(changes);
     }
     void StoreSpotifyToken(JsonElement root) {
         var expiry = DateTimeOffset.UtcNow.AddSeconds(root.TryGetProperty("expires_in", out var e) ? Math.Max(60, e.GetInt32()) : 3600);
         var changes = new Dictionary<string, string> { ["spotifyAccessToken"] = root.GetProperty("access_token").GetString()!, ["spotifyTokenExpiry"] = expiry.ToUnixTimeSeconds().ToString() };
         if (root.TryGetProperty("refresh_token", out var r)) changes["spotifyRefreshToken"] = r.GetString() ?? vault.Get("spotifyRefreshToken");
-        vault.SetMany(changes); lock (gate) spotifyTokenExpires = expiry;
+        vault.SetMany(changes);
     }
 
-    public async Task ValidateTwitch() {
+    public async Task ValidateTwitch(bool allowRefresh = true) {
         string token; long generation; lock (gate) { token = vault.Get("twitchAccessToken"); generation = twitchGeneration; }
         if (token.Length == 0) { lock (gate) if (generation == twitchGeneration) twitchStatus = "Disconnected"; return; }
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{TwitchAuth}/validate"); req.Headers.Authorization = new AuthenticationHeaderValue("OAuth", token);
-        using var res = await http.SendAsync(req); if (res.StatusCode == HttpStatusCode.Unauthorized) { await RefreshTwitch(generation); return; }
+        using var res = await http.SendAsync(req);
+        if (res.StatusCode == HttpStatusCode.Unauthorized) {
+            if (allowRefresh) await RefreshTwitch(generation);
+            else lock (gate) if (generation == twitchGeneration) twitchStatus = "Reconnect required";
+            return;
+        }
         if (!res.IsSuccessStatusCode) { lock (gate) if (generation == twitchGeneration) twitchStatus = "Reconnecting"; return; }
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync()); var root = doc.RootElement;
         lock (gate) {
@@ -273,15 +312,20 @@ public sealed class Connections {
         if (!res.IsSuccessStatusCode) { lock (gate) if (generation == twitchGeneration) twitchStatus = "Reconnect required"; return; }
         using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
         lock (gate) { if (generation != twitchGeneration) return; StoreTwitchToken(doc.RootElement); }
-        await ValidateTwitch();
+        await ValidateTwitch(allowRefresh: false);
     }
     public async Task<bool> EnsureTwitchValid(bool validate = false) {
-        long generation; string status; bool initialized; lock (gate) { generation = twitchGeneration; status = twitchStatus; initialized = twitchUserId.Length > 0; if (vault.Get("twitchAccessToken").Length == 0) return false; }
+        long generation; string status; bool initialized;
+        lock (gate) {
+            generation = twitchGeneration; status = twitchStatus; initialized = twitchUserId.Length > 0;
+            if (vault.Get("twitchAccessToken").Length == 0 || status == "Reconnect required") return false;
+        }
         if (DateTimeOffset.UtcNow >= ReadExpiry(vault.Get("twitchTokenExpiry")).AddMinutes(-5)) await RefreshTwitch(generation);
         else if (validate || !initialized || status != "Connected" && status != "Some feeds unavailable") await ValidateTwitch();
         lock (gate) return generation == twitchGeneration && twitchUserId.Length > 0 && twitchStatus is "Connected" or "Some feeds unavailable";
     }
     public string TwitchAccessToken => vault.Get("twitchAccessToken");
+    public bool HasSpotifyToken => vault.Get("spotifyAccessToken").Length > 0;
     public string TwitchClientId => vault.Get("twitchClientId").Trim() is { Length: > 0 } id ? id : DefaultTwitchClientId;
     public string TwitchUserId { get { lock (gate) return twitchUserId.Length > 0 ? twitchUserId : vault.Get("twitchUserId"); } }
     public void SetTwitchStatus(string status) { lock (gate) twitchStatus = Clean(status, 48); }
@@ -316,48 +360,87 @@ public sealed class Connections {
     }
     static DateTimeOffset ReadExpiry(string key) => long.TryParse(key, out var seconds) ? DateTimeOffset.FromUnixTimeSeconds(seconds) : DateTimeOffset.MinValue;
 
+    async Task<string?> RefreshSpotifyAsync(long generation) {
+        var refresh = vault.Get("spotifyRefreshToken");
+        if (refresh.Length == 0) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnect required"; return null; }
+        using var refreshRes = await http.PostAsync($"{SpotifyAuth}/api/token", new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = RequiredClientId("spotifyClientId", "Spotify"), ["grant_type"] = "refresh_token", ["refresh_token"] = refresh }));
+        if (!refreshRes.IsSuccessStatusCode) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnect required"; return null; }
+        using var refreshDoc = JsonDocument.Parse(await refreshRes.Content.ReadAsStringAsync());
+        lock (gate) { if (generation != spotifyGeneration) return null; StoreSpotifyToken(refreshDoc.RootElement); return vault.Get("spotifyAccessToken"); }
+    }
+
     public async Task PollSpotify() {
-        string token; long generation; lock (gate) { generation = spotifyGeneration; token = vault.Get("spotifyAccessToken"); }
-        if (token.Length == 0) { lock (gate) if (generation == spotifyGeneration && spotifyStatus != "Waiting for sign in") spotifyStatus = "Disconnected"; return; }
-        if (DateTimeOffset.UtcNow >= ReadExpiry(vault.Get("spotifyTokenExpiry")).AddMinutes(-5)) {
-            var refresh = vault.Get("spotifyRefreshToken"); if (refresh.Length == 0) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnect required"; return; }
-            using var refreshRes = await http.PostAsync($"{SpotifyAuth}/api/token", new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = RequiredClientId("spotifyClientId", "Spotify"), ["grant_type"] = "refresh_token", ["refresh_token"] = refresh }));
-            if (!refreshRes.IsSuccessStatusCode) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnect required"; return; }
-            using var refreshDoc = JsonDocument.Parse(await refreshRes.Content.ReadAsStringAsync());
-            lock (gate) { if (generation != spotifyGeneration) return; StoreSpotifyToken(refreshDoc.RootElement); token = vault.Get("spotifyAccessToken"); }
-        }
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{SpotifyApi}/me/player/currently-playing"); req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        using var response = await http.SendAsync(req);
-        if (!IsSpotifyCurrent(generation)) return;
-        if (response.StatusCode == HttpStatusCode.Unauthorized) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnect required"; return; }
-        if (response.StatusCode == HttpStatusCode.NoContent) {
-            JsonObject? paused = null;
-            lock (gate) { if (generation != spotifyGeneration) return; spotifyStatus = "Connected"; if (nowPlaying is not null) { nowPlaying["isPlaying"] = false; paused = nowPlaying.DeepClone().AsObject(); } }
-            if (paused is not null && IsSpotifyCurrent(generation)) await hub.Clients.All.SendAsync("nowPlaying", paused);
-            return;
-        }
-        if (!response.IsSuccessStatusCode) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnecting"; return; }
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync()); var root = doc.RootElement;
-        if (!root.TryGetProperty("item", out var item) || item.ValueKind != JsonValueKind.Object) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Connected"; return; }
-        var id = item.TryGetProperty("id", out var tid) ? tid.GetString() ?? "" : "";
-        var image = item.TryGetProperty("album", out var albumObj) && albumObj.ValueKind == JsonValueKind.Object && albumObj.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array && images.GetArrayLength() > 0 && images[0].TryGetProperty("url", out var artUrl) ? artUrl.GetString() : null;
-        var albumName = item.TryGetProperty("album", out var albumData) && albumData.ValueKind == JsonValueKind.Object && albumData.TryGetProperty("name", out var albumTitle) ? albumTitle.GetString() : "";
-        var artists = item.TryGetProperty("artists", out var arts) && arts.ValueKind == JsonValueKind.Array ? arts.EnumerateArray().Select(a => a.TryGetProperty("name", out var n) ? Clean(n.GetString(), 100) : "").Where(x => x.Length > 0).ToArray() : Array.Empty<string>();
-        var safeImage = Uri.TryCreate(image, UriKind.Absolute, out var artUri) && artUri.Scheme == "https" && artUri.Host == "i.scdn.co" ? image : null;
-        var next = new JsonObject { ["trackId"] = id, ["title"] = Clean(item.TryGetProperty("name", out var nm) ? nm.GetString() : "", 200), ["artists"] = JsonSerializer.SerializeToNode(artists), ["album"] = Clean(albumName, 200), ["artUrl"] = safeImage is null ? null : "/api/spotify/art?id=" + Uri.EscapeDataString(id), ["progressMs"] = root.TryGetProperty("progress_ms", out var pr) && pr.ValueKind == JsonValueKind.Number ? pr.GetInt32() : 0, ["durationMs"] = item.TryGetProperty("duration_ms", out var du) ? du.GetInt32() : 0, ["isPlaying"] = root.TryGetProperty("is_playing", out var playing) && playing.GetBoolean() };
-        lock (gate) { if (generation != spotifyGeneration) return; spotifyStatus = "Connected"; nowPlaying = next.DeepClone().AsObject(); lastSpotifyTrack = id; spotifyArtUrl = safeImage ?? ""; }
-        if (IsSpotifyCurrent(generation)) await hub.Clients.All.SendAsync("nowPlaying", next);
+        await spotifyPollGate.WaitAsync();
+        try {
+            string token; long generation; string status; DateTimeOffset retryAfter;
+            lock (gate) { generation = spotifyGeneration; status = spotifyStatus; retryAfter = spotifyRetryAfter; token = vault.Get("spotifyAccessToken"); }
+            if (token.Length == 0) { lock (gate) if (generation == spotifyGeneration && spotifyStatus != "Waiting for sign in") spotifyStatus = "Disconnected"; return; }
+            if (status == "Reconnect required" || DateTimeOffset.UtcNow < retryAfter) return;
+            var refreshed = false;
+            if (DateTimeOffset.UtcNow >= ReadExpiry(vault.Get("spotifyTokenExpiry")).AddMinutes(-5)) {
+                var nextToken = await RefreshSpotifyAsync(generation);
+                if (nextToken is null) return;
+                token = nextToken; refreshed = true;
+            }
+            async Task<HttpResponseMessage> FetchPlaying(string access) {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{SpotifyApi}/me/player/currently-playing");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
+                return await http.SendAsync(req);
+            }
+            using var initial = await FetchPlaying(token);
+            var response = initial;
+            HttpResponseMessage? retryResponse = null;
+            try {
+                if (!IsSpotifyCurrent(generation)) return;
+                if (response.StatusCode == HttpStatusCode.Unauthorized && !refreshed) {
+                    var nextToken = await RefreshSpotifyAsync(generation);
+                    if (nextToken is null) return;
+                    retryResponse = await FetchPlaying(nextToken);
+                    response = retryResponse;
+                    if (!IsSpotifyCurrent(generation)) return;
+                }
+                if (response.StatusCode == HttpStatusCode.Unauthorized) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnect required"; return; }
+                if (response.StatusCode == HttpStatusCode.TooManyRequests) {
+                    var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10);
+                    lock (gate) if (generation == spotifyGeneration) spotifyRetryAfter = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(Math.Clamp(wait.TotalSeconds, 2, 120));
+                    return;
+                }
+                if (response.StatusCode == HttpStatusCode.NoContent) {
+                    JsonObject? paused = null;
+                    lock (gate) { if (generation != spotifyGeneration) return; spotifyStatus = "Connected"; if (nowPlaying is not null) { nowPlaying["isPlaying"] = false; paused = nowPlaying.DeepClone().AsObject(); } }
+                    if (paused is not null && IsSpotifyCurrent(generation)) await hub.Clients.All.SendAsync("nowPlaying", paused);
+                    return;
+                }
+                if (!response.IsSuccessStatusCode) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Reconnecting"; return; }
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync()); var root = doc.RootElement;
+                if (!root.TryGetProperty("item", out var item) || item.ValueKind != JsonValueKind.Object) { lock (gate) if (generation == spotifyGeneration) spotifyStatus = "Connected"; return; }
+                var id = item.TryGetProperty("id", out var tid) ? tid.GetString() ?? "" : "";
+                var image = item.TryGetProperty("album", out var albumObj) && albumObj.ValueKind == JsonValueKind.Object && albumObj.TryGetProperty("images", out var images) && images.ValueKind == JsonValueKind.Array && images.GetArrayLength() > 0 && images[0].TryGetProperty("url", out var artUrl) ? artUrl.GetString() : null;
+                var albumName = item.TryGetProperty("album", out var albumData) && albumData.ValueKind == JsonValueKind.Object && albumData.TryGetProperty("name", out var albumTitle) ? albumTitle.GetString() : "";
+                var artists = item.TryGetProperty("artists", out var arts) && arts.ValueKind == JsonValueKind.Array ? arts.EnumerateArray().Select(a => a.TryGetProperty("name", out var n) ? Clean(n.GetString(), 100) : "").Where(x => x.Length > 0).ToArray() : Array.Empty<string>();
+                var safeImage = Uri.TryCreate(image, UriKind.Absolute, out var artUri) && artUri.Scheme == "https" && artUri.Host == "i.scdn.co" ? image : null;
+                var next = new JsonObject { ["trackId"] = id, ["title"] = Clean(item.TryGetProperty("name", out var nm) ? nm.GetString() : "", 200), ["artists"] = JsonSerializer.SerializeToNode(artists), ["album"] = Clean(albumName, 200), ["artUrl"] = safeImage is null ? null : "/api/spotify/art?id=" + Uri.EscapeDataString(id), ["progressMs"] = root.TryGetProperty("progress_ms", out var pr) && pr.ValueKind == JsonValueKind.Number ? pr.GetInt32() : 0, ["durationMs"] = item.TryGetProperty("duration_ms", out var du) ? du.GetInt32() : 0, ["isPlaying"] = root.TryGetProperty("is_playing", out var playing) && playing.GetBoolean() };
+                lock (gate) { if (generation != spotifyGeneration) return; spotifyStatus = "Connected"; nowPlaying = next.DeepClone().AsObject(); spotifyArtUrl = safeImage ?? ""; }
+                if (IsSpotifyCurrent(generation)) await hub.Clients.All.SendAsync("nowPlaying", next);
+            } finally { retryResponse?.Dispose(); }
+        } finally { spotifyPollGate.Release(); }
     }
     bool IsSpotifyCurrent(long generation) { lock (gate) return generation == spotifyGeneration; }
     public async Task<(byte[] Bytes, string ContentType)?> GetArt(string id) {
-        var current = NowPlaying; string target;
-        lock (gate) target = current?["trackId"]?.GetValue<string>() == id ? spotifyArtUrl : "";
+        string target;
+        lock (gate) target = nowPlaying?["trackId"]?.GetValue<string>() == id ? spotifyArtUrl : "";
         if (!Uri.TryCreate(target, UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.Host != "i.scdn.co") return null;
-        using var res = await http.GetAsync(uri); if (!res.IsSuccessStatusCode || res.Content.Headers.ContentLength is > 5_000_000) return null;
-        var bytes = await res.Content.ReadAsByteArrayAsync();
+        using var res = await http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
         var type = res.Content.Headers.ContentType?.MediaType;
-        if (bytes.Length > 5_000_000 || type is not ("image/jpeg" or "image/png" or "image/webp")) return null;
-        return (bytes, type);
+        if (!res.IsSuccessStatusCode || res.Content.Headers.ContentLength is > 5_000_000 || type is not ("image/jpeg" or "image/png" or "image/webp")) return null;
+        await using var stream = await res.Content.ReadAsStreamAsync();
+        using var ms = new MemoryStream();
+        var buf = new byte[8192]; int read;
+        while ((read = await stream.ReadAsync(buf)) > 0) {
+            if (ms.Length + read > 5_000_000) return null;
+            ms.Write(buf, 0, read);
+        }
+        return (ms.ToArray(), type);
     }
 
     public async Task<JsonObject[]> SearchCategories(string query) {
@@ -427,14 +510,17 @@ public sealed class Connections {
         foreach (var g in CurrentGoals()) await client.SendAsync("goal", new { id = g.Key, current = g.Value });
     }
     public void ReconcileGoals() {
+        var doc = state.Document;
+        var elements = GoalElements(doc).ToArray();
         lock (gate) {
-            foreach (var el in GoalElements(state.Document)) {
+            var dirty = false;
+            foreach (var el in elements) {
                 var started = el.props["startedAt"]?.GetValue<string>() ?? "";
-                if (!goalResets.TryGetValue(el.id, out var old) || old != started) { goalResets[el.id] = started; goals[el.id] = 0; }
+                if (!goalResets.TryGetValue(el.id, out var old) || old != started) { goalResets[el.id] = started; goals[el.id] = 0; dirty = true; }
             }
-            var existing = GoalElements(state.Document).Select(x => x.id).ToHashSet(StringComparer.Ordinal);
-            foreach (var key in goals.Keys.Where(k => !existing.Contains(k)).ToArray()) { goals.Remove(key); goalResets.Remove(key); }
-            PersistGoals();
+            var existing = elements.Select(x => x.id).ToHashSet(StringComparer.Ordinal);
+            foreach (var key in goals.Keys.Where(k => !existing.Contains(k)).ToArray()) { goals.Remove(key); goalResets.Remove(key); dirty = true; }
+            if (dirty) PersistGoals();
         }
     }
     KeyValuePair<string, long>[] CurrentGoals() { lock (gate) return goals.ToArray(); }
@@ -451,21 +537,28 @@ public sealed class Connections {
     }
     public void SetCategory(JsonObject value) { lock (gate) category = value.DeepClone().AsObject(); }
     public async Task<bool> CheckCompanionAsync() {
+        bool online;
         try {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             using var res = await http.GetAsync("http://127.0.0.1:5051/api/license", timeout.Token);
-            companionOnline = res.IsSuccessStatusCode;
-            lock (gate) companionStatus = companionOnline ? "Connected" : vault.Get("license").Length == 0 ? "Not connected" : "Offline";
+            online = res.IsSuccessStatusCode;
         } catch {
-            companionOnline = false;
-            lock (gate) companionStatus = vault.Get("license").Length == 0 ? "Not connected" : "Offline";
+            online = false;
         }
-        return companionOnline;
+        lock (gate) {
+            companionOnline = online;
+            companionStatus = online ? "Connected" : vault.Get("license").Length == 0 ? "Not connected" : "Offline";
+        }
+        return online;
     }
     public object CardConfig() {
-        var doc = state.Document; var el = doc["scenes"]?.AsArray().SelectMany(s => s?["elements"]?.AsArray() ?? new JsonArray()).FirstOrDefault(e => e?["type"]?.GetValue<string>() == "spotify");
+        var doc = state.Document;
+        var activeId = doc["activeSceneId"]?.GetValue<string>();
+        var activeScene = doc["scenes"]?.AsArray().FirstOrDefault(s => s?["id"]?.GetValue<string>() == activeId);
+        var el = activeScene?["elements"]?.AsArray().FirstOrDefault(e => e?["type"]?.GetValue<string>() == "spotify")
+            ?? doc["scenes"]?.AsArray().SelectMany(s => s?["elements"]?.AsArray() ?? new JsonArray()).FirstOrDefault(e => e?["type"]?.GetValue<string>() == "spotify");
         var rect = el?["rect"] as JsonObject; var p = el?["props"] as JsonObject;
-          return new { enabled = p?["enabled"]?.GetValue<bool>() ?? true, x = Number(rect?["x"], 1391)/1920, y = Number(rect?["y"], 24)/1080, w = Number(rect?["w"], 505)/1920, h = Number(rect?["h"], 109)/1080, style = p?["style"]?.GetValue<string>() ?? "pill", accent = p?["accent"]?.GetValue<string>(), backdrop = p?["backdrop"]?.GetValue<string>() ?? "art", opacity = Number(p?["opacity"], 1), visualizer = p?["visualizer"]?.GetValue<string>() ?? "auto", coverSheen = p?["coverSheen"]?.GetValue<bool>() ?? true };
+        return new { enabled = p?["enabled"]?.GetValue<bool>() ?? true, x = Number(rect?["x"], 1391)/1920, y = Number(rect?["y"], 24)/1080, w = Number(rect?["w"], 505)/1920, h = Number(rect?["h"], 109)/1080, style = p?["style"]?.GetValue<string>() ?? "pill", accent = p?["accent"]?.GetValue<string>(), backdrop = p?["backdrop"]?.GetValue<string>() ?? "art", opacity = Number(p?["opacity"], 1), visualizer = p?["visualizer"]?.GetValue<string>() ?? "auto", coverSheen = p?["coverSheen"]?.GetValue<bool>() ?? true };
     }
     static double Number(JsonNode? n, double fallback) => double.TryParse(n?.ToJsonString(),System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out var number) && double.IsFinite(number) ? number : fallback;
     static string Clean(string? s, int max) => new((s ?? "").Where(c => !char.IsControl(c)).Take(max).ToArray());

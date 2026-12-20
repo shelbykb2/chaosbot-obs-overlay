@@ -10,7 +10,7 @@ import { useStore } from './store';
 const STARTERS = [
   'Cozy and purple. Chat down the left, the Spotify card in the top right.',
   'Clean and minimal. Only the Spotify card, small, in a corner.',
-  'Bright and loud. A command feed, chat, and alerts for follows and subs.',
+  'Bright and loud. A goal bar, chat, and alerts for follows and subs.',
 ];
 
 export function DescribePanel() {

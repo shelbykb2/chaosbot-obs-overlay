@@ -14,6 +14,8 @@ export type TickFn = (now: number, dt: number) => boolean;
 
 const FRAME_MS = 1000 / 30;
 const subs = new Set<TickFn>();
+const holders = new Set<symbol>();
+let manualAllowed = false;
 let allowed = false;
 let raf = 0;
 let timer = 0;
@@ -24,6 +26,14 @@ function stop() {
   if (timer) clearTimeout(timer);
   raf = 0;
   timer = 0;
+}
+
+function syncAllowed() {
+  const next = manualAllowed || holders.size > 0;
+  if (next === allowed) return;
+  allowed = next;
+  if (next) clock.wake();
+  else stop();
 }
 
 function frame(now: number) {
@@ -50,10 +60,8 @@ function schedule(from: number) {
 
 export const clock = {
   setAllowed(on: boolean) {
-    if (on === allowed) return;
-    allowed = on;
-    if (on) clock.wake();
-    else stop();
+    manualAllowed = on;
+    syncAllowed();
   },
   /** Something new to animate (a spectrum frame arrived): start the loop if it is idle. */
   wake() {
@@ -65,6 +73,20 @@ export const clock = {
     return raf !== 0 || timer !== 0;
   },
 };
+
+/** Reference-counted clock enablement so overlapping cross-fading components do not overwrite each other. */
+export function useClockAllowed(on: boolean) {
+  useEffect(() => {
+    if (!on) return;
+    const token = Symbol('clock');
+    holders.add(token);
+    syncAllowed();
+    return () => {
+      holders.delete(token);
+      syncAllowed();
+    };
+  }, [on]);
+}
 
 /** Subscribes a tick for the component's lifetime. The latest callback is always used. */
 export function useClock(fn: TickFn | null) {

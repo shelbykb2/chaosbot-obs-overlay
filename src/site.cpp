@@ -16,6 +16,10 @@ static const Qt::CaseSensitivity kCase = Qt::CaseSensitive;
 
 void site_init(const QString &dir)
 {
+	if (dir.isEmpty()) {
+		g_dir.clear();
+		return;
+	}
 	QDir().mkpath(dir);
 	g_dir = QDir(dir).canonicalPath();
 }
@@ -29,7 +33,7 @@ static bool inside_site(const QString &canonical)
 
 static bool reserved_name(const QString &segment)
 {
-	const QString base = segment.section('.', 0, 0).toLower();
+	const QString base = segment.section('.', 0, 0).trimmed().toLower();
 	if (base == "con" || base == "prn" || base == "aux" || base == "nul") return true;
 	if ((base.startsWith("com") || base.startsWith("lpt")) && base.size() == 4 && base[3] >= '0' && base[3] <= '9')
 		return true;
@@ -40,7 +44,7 @@ bool clean_request_path(const QByteArray &raw, QString *rel)
 {
 	if (raw.isEmpty() || raw[0] != '/' || raw.startsWith("//")) return false;
 	const QString p = QUrl::fromPercentEncoding(raw);
-	if (p.contains("..") || p.contains(QLatin1Char('\\')) || p.contains(QLatin1Char(':'))) return false;
+	if (p.contains(QLatin1Char('\\')) || p.contains(QLatin1Char(':'))) return false;
 	for (const QChar c : p)
 		if (c.unicode() < 0x20 || c.unicode() == 0x7f) return false;
 	if (p.startsWith("//")) return false;
@@ -53,7 +57,7 @@ bool clean_request_path(const QByteArray &raw, QString *rel)
 			if (last) continue; // trailing slash
 			return false;       // "a//b"
 		}
-		if (s == "." || s.endsWith('.') || s.endsWith(' ') || reserved_name(s)) return false;
+		if (s == "." || s == ".." || s.endsWith('.') || s.endsWith(' ') || reserved_name(s)) return false;
 	}
 	*rel = r;
 	return true;
@@ -80,13 +84,16 @@ bool resolve_write(const QString &rel, QString *file)
 	if (g_dir.isEmpty() || rel.isEmpty() || rel.endsWith('/')) return false;
 	const QString full = g_dir + "/" + rel;
 	QFileInfo target(full);
-	if (target.isDir()) return false;
+	if (target.isSymLink() || target.isDir()) return false;
 	if (target.exists()) {
 		const QString c = target.canonicalFilePath();
 		if (c.isEmpty() || !inside_site(c)) return false;
 	}
 	QString parent = target.absolutePath();
-	while (!QFileInfo(parent).isDir()) {
+	while (true) {
+		QFileInfo pfi(parent);
+		if (pfi.isSymLink()) return false;
+		if (pfi.isDir()) break;
 		const int slash = parent.lastIndexOf('/');
 		if (slash <= 0) return false;
 		parent = parent.left(slash);

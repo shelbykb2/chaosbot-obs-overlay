@@ -12,17 +12,33 @@ export function Connections() {
   useEffect(()=>{const fn=()=>setOpen(true);window.addEventListener('overlay-connections',fn);return()=>window.removeEventListener('overlay-connections',fn);},[]);
   useEffect(()=>{
     if(!open)return;
+    setError('');setDevice('');
     privateApi('settings').then(setSettings).catch(e=>setError(e.message));
-    const tick=()=>fetch('/api/status').then(r=>r.json()).then(setStatus).catch(()=>{});
-    tick();const timer=setInterval(tick,1500);return()=>clearInterval(timer);
+    const tick=()=>fetch('/api/status',{cache:'no-store'}).then(r=>r.json()).then(setStatus).catch(()=>{});
+    tick();const timer=setInterval(tick,1500);
+    const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape'){e.preventDefault();setOpen(false);}};
+    window.addEventListener('keydown',onKey);
+    return()=>{clearInterval(timer);window.removeEventListener('keydown',onKey);};
   },[open]);
   if(!open)return null;
-  const update=(key:keyof Settings,value:string)=>setSettings(s=>s?{...s,[key]:value}:s);
-  const field=(key:keyof Settings,label:string,type: 'text' | 'password' | 'url' = 'text',hint?:string)=>(<label class="connection-field"><span>{label}</span>{type==='password'?<input type="password" aria-label={label} value={String(settings?.[key]??'')} autoComplete="off" onInput={e=>update(key,e.currentTarget.value)} />:<input type="text" aria-label={label} value={String(settings?.[key]??'')} autoComplete="off" onInput={e=>update(key,e.currentTarget.value)} />}{hint&&<small>{hint}</small>}</label>);
+  const update=(key:keyof Settings,value:string)=>setSettings(s=>{
+    if(!s)return s;
+    const next={...s,[key]:value};
+    if(key==='aiProvider'&&value!==s.aiProvider)next.apiKey='';
+    return next;
+  });
+  const field=(key:keyof Settings,label:string,type: 'text' | 'password' | 'url' = 'text',hint?:string)=>(<label class="connection-field"><span>{label}</span>{type==='password'?<input type="password" aria-label={label} value={String(settings?.[key]??'')} autoComplete="off" onInput={e=>update(key,e.currentTarget.value)} />:type==='url'?<input type="url" aria-label={label} value={String(settings?.[key]??'')} autoComplete="off" onInput={e=>update(key,e.currentTarget.value)} />:<input type="text" aria-label={label} value={String(settings?.[key]??'')} autoComplete="off" onInput={e=>update(key,e.currentTarget.value)} />}{hint&&<small>{hint}</small>}</label>);
   const save=async()=>{if(!settings)return;await privateApi('settings',settings);};
   const act=async(provider:string,disconnect=false)=>{
     setBusy(true);setError('');
-    try{await save();const result=await privateApi(`${disconnect?'disconnect':'connect'}/${provider}`,{});if(result.code)setDevice(result.code);if(result.user_code)setDevice(result.user_code);setSettings(await privateApi('settings'));}
+    try{
+      if(!disconnect)await save();
+      else if(provider==='twitch')setDevice('');
+      const result=await privateApi(`${disconnect?'disconnect':'connect'}/${provider}`,{});
+      if(result.code)setDevice(result.code);
+      if(result.user_code)setDevice(result.user_code);
+      setSettings(await privateApi('settings'));
+    }
     catch(e){setError(e instanceof Error?e.message:'Could not connect.');}finally{setBusy(false);}
   };
   return <div class="connection-shade" onClick={e=>{if(e.target===e.currentTarget)setOpen(false);}}><section class="connections" role="dialog" aria-modal="true" aria-labelledby="connection-title">

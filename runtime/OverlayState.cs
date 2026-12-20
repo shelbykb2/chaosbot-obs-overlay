@@ -82,15 +82,17 @@ public sealed class OverlayState {
             next["activeSceneId"] = id; Save(next);
         }
     }
-    public void ValidatePreview(JsonObject preview) {
-        var id = preview["sceneId"]?.GetValue<string>() ?? "";
+    public object ValidatePreview(JsonObject preview) {
+        var id = preview["sceneId"] is JsonValue sv && sv.TryGetValue<string>(out var sid) ? sid : "";
         var next = Document;
         var scene = next["scenes"]!.AsArray().FirstOrDefault(s => s?["id"]?.GetValue<string>() == id);
         if (scene is null || preview["elements"] is not JsonArray elements) throw new InvalidDataException("Invalid preview.");
-        scene["elements"] = elements.DeepClone(); Validate(next);
+        var cloned = elements.DeepClone();
+        scene["elements"] = cloned; Validate(next);
+        return new { sceneId = id, elements = elements.DeepClone() };
     }
     public static void Validate(JsonObject doc) {
-        if (doc.ToJsonString().Length > 2 * 1024 * 1024 || doc["schemaVersion"]?.GetValue<int>() != 1) throw new InvalidDataException("Unsupported or oversized layout.");
+        if (doc.ToJsonString().Length > 2 * 1024 * 1024 || doc["schemaVersion"] is not JsonValue sv || !sv.TryGetValue<int>(out var ver) || ver != 1) throw new InvalidDataException("Unsupported or oversized layout.");
         if (doc["scenes"] is not JsonArray scenes || scenes.Count is < 1 or > 24) throw new InvalidDataException("Keep between one and 24 layouts.");
         var sceneIds = new HashSet<string>();
         foreach (var s in scenes) {
@@ -115,10 +117,11 @@ public sealed class OverlayState {
             }
             if (s["showFor"] is JsonArray triggers) {
                 if (triggers.Count > 16) throw new InvalidDataException("A layout can have up to 16 triggers.");
-                foreach (var t in triggers) { if (t?["kind"]?.GetValue<string>() is not ("game" or "category")) throw new InvalidDataException("Unknown layout trigger."); Text(t["value"], 256); Text(t["label"], 256); }
+                foreach (var t in triggers) { if (t?["kind"] is not JsonValue kv || !kv.TryGetValue<string>(out var kind) || kind is not ("game" or "category")) throw new InvalidDataException("Unknown layout trigger."); Text(t["value"], 256); Text(t["label"], 256); }
             }
         }
-        if (!sceneIds.Contains(doc["activeSceneId"]?.GetValue<string>() ?? "")) throw new InvalidDataException("Choose an existing live layout.");
+        var active = doc["activeSceneId"] is JsonValue av && av.TryGetValue<string>(out var aid) ? aid : "";
+        if (!sceneIds.Contains(active)) throw new InvalidDataException("Choose an existing live layout.");
     }
     static string Text(JsonNode? node, int max) {
         if (node is not JsonValue val || !val.TryGetValue<string>(out var text) || string.IsNullOrWhiteSpace(text) || text.Length > max || text.Any(char.IsControl)) throw new InvalidDataException("A layout has an invalid name or identifier.");
@@ -141,12 +144,17 @@ public sealed class OverlayState {
             else if (System.Text.Encoding.ASCII.GetString(bytes,0,3) == "ID3" || bytes[0] == 255 && (bytes[1] & 224) == 224) ext = "mp3";
         }
         if (ext is null) throw new InvalidDataException(sound ? "Use MP3, OGG or WAV." : "Use PNG, JPG, GIF or WebP. SVG is not supported.");
-        var dir = Path.Combine(Site,"overlay",sound ? "sounds" : "images"); Directory.CreateDirectory(dir);
+        var dir = Path.Combine(Site,"overlay",sound ? "sounds" : "images");
         var name = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant() + "." + ext;
         var dest = Path.Combine(dir,name);
-        if (!File.Exists(dest)) {
-            if (new DirectoryInfo(dir).EnumerateFiles().Sum(f => f.Length) + bytes.Length > 64 * 1024 * 1024) throw new InvalidDataException("Your media library is full (64 MB).");
-            File.WriteAllBytes(dest,bytes);
+        lock (gate) {
+            Directory.CreateDirectory(dir);
+            if (!File.Exists(dest)) {
+                if (new DirectoryInfo(dir).EnumerateFiles().Sum(f => f.Length) + bytes.Length > 64 * 1024 * 1024) throw new InvalidDataException("Your media library is full (64 MB).");
+                var temp = dest + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try { File.WriteAllBytes(temp, bytes); File.Move(temp, dest, true); }
+                finally { if (File.Exists(temp)) try { File.Delete(temp); } catch { } }
+            }
         }
         return name;
     }

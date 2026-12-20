@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Overlay.Audio;
@@ -13,13 +14,13 @@ namespace Overlay.Audio;
 /// <para>
 /// Native AOT, like the capture: a block of native memory laid out as a COM object (vtable pointer
 /// first) with static unmanaged callbacks, so nothing is marshalled and nothing can be trimmed.
-/// Windows calls it on its own thread; the only state is one flag, written there and read by the
-/// capture thread. Its lifetime is the owner's, so AddRef and Release count nothing: the owner
-/// unregisters it before freeing it.
+/// Windows calls it on its own thread; the object tracks a real atomic COM reference count so
+/// native memory is only freed once both the owner and Windows have released their references.
 /// </para>
 /// </remarks>
 internal sealed unsafe class DefaultDeviceWatch : IDisposable
 {
+    private const int EPointer = unchecked((int)0x80004003);
     private const int NoInterface = unchecked((int)0x80004002);
     private const int ERender = 0;
     private const int EConsole = 0;
@@ -32,6 +33,7 @@ internal sealed unsafe class DefaultDeviceWatch : IDisposable
     private struct Native
     {
         public nint* Vtbl;
+        public int RefCount;
         public int Changed;
     }
 
@@ -42,48 +44,83 @@ internal sealed unsafe class DefaultDeviceWatch : IDisposable
         public uint PropertyId;
     }
 
-    private Native* _native;
+    private nint _native;
 
     public DefaultDeviceWatch()
     {
-        _native = (Native*)NativeMemory.AllocZeroed((nuint)sizeof(Native));
-        _native->Vtbl = Vtable;
+        var native = (Native*)NativeMemory.AllocZeroed((nuint)sizeof(Native));
+        native->Vtbl = Vtable;
+        native->RefCount = 1;
+        _native = (nint)native;
     }
 
     /// <summary>The IMMNotificationClient pointer to register.</summary>
-    public nint ComPointer => (nint)_native;
+    public nint ComPointer => Volatile.Read(ref _native);
 
     /// <summary>True once the default playback device has changed since this was made.</summary>
-    public bool Changed => Volatile.Read(ref _native->Changed) != 0;
+    public bool Changed
+    {
+        get
+        {
+            var ptr = (Native*)Volatile.Read(ref _native);
+            return ptr != null && Volatile.Read(ref ptr->Changed) != 0;
+        }
+    }
 
     public void Dispose()
     {
-        if (_native != null)
+        var ptr = Interlocked.Exchange(ref _native, 0);
+        if (ptr != 0)
         {
-            NativeMemory.Free(_native);
-            _native = null;
+            ReleaseCore(ptr);
         }
     }
 
     private static nint* BuildVtable()
     {
         var v = (nint*)NativeMemory.Alloc(8, (nuint)sizeof(nint));
-        v[0] = (nint)(delegate* unmanaged<nint, Guid*, nint*, int>)&QueryInterface;
-        v[1] = (nint)(delegate* unmanaged<nint, uint>)&AddRef;
-        v[2] = (nint)(delegate* unmanaged<nint, uint>)&AddRef;
-        v[3] = (nint)(delegate* unmanaged<nint, char*, uint, int>)&OnDeviceStateChanged;
-        v[4] = (nint)(delegate* unmanaged<nint, char*, int>)&OnDeviceAddedOrRemoved;
-        v[5] = (nint)(delegate* unmanaged<nint, char*, int>)&OnDeviceAddedOrRemoved;
-        v[6] = (nint)(delegate* unmanaged<nint, int, int, char*, int>)&OnDefaultDeviceChanged;
-        v[7] = (nint)(delegate* unmanaged<nint, char*, PropertyKey, int>)&OnPropertyValueChanged;
+        v[0] = (nint)(delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)&QueryInterface;
+        v[1] = (nint)(delegate* unmanaged[Stdcall]<nint, uint>)&AddRef;
+        v[2] = (nint)(delegate* unmanaged[Stdcall]<nint, uint>)&Release;
+        v[3] = (nint)(delegate* unmanaged[Stdcall]<nint, char*, uint, int>)&OnDeviceStateChanged;
+        v[4] = (nint)(delegate* unmanaged[Stdcall]<nint, char*, int>)&OnDeviceAddedOrRemoved;
+        v[5] = (nint)(delegate* unmanaged[Stdcall]<nint, char*, int>)&OnDeviceAddedOrRemoved;
+        v[6] = (nint)(delegate* unmanaged[Stdcall]<nint, int, int, char*, int>)&OnDefaultDeviceChanged;
+        v[7] = (nint)(delegate* unmanaged[Stdcall]<nint, char*, PropertyKey, int>)&OnPropertyValueChanged;
         return v;
     }
 
-    [UnmanagedCallersOnly]
+    private static uint AddRefCore(nint self)
+        => (uint)Interlocked.Increment(ref ((Native*)self)->RefCount);
+
+    private static uint ReleaseCore(nint self)
+    {
+        var remaining = Interlocked.Decrement(ref ((Native*)self)->RefCount);
+        if (remaining == 0)
+        {
+            NativeMemory.Free((void*)self);
+        }
+
+        return (uint)Math.Max(0, remaining);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int QueryInterface(nint self, Guid* iid, nint* result)
     {
+        if (result == null)
+        {
+            return EPointer;
+        }
+
+        if (iid == null)
+        {
+            *result = 0;
+            return EPointer;
+        }
+
         if (*iid == IidUnknown || *iid == IidNotificationClient)
         {
+            AddRefCore(self);
             *result = self;
             return 0;
         }
@@ -92,16 +129,19 @@ internal sealed unsafe class DefaultDeviceWatch : IDisposable
         return NoInterface;
     }
 
-    [UnmanagedCallersOnly]
-    private static uint AddRef(nint self) => 1;
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint AddRef(nint self) => AddRefCore(self);
 
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint Release(nint self) => ReleaseCore(self);
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int OnDeviceStateChanged(nint self, char* id, uint state) => 0;
 
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int OnDeviceAddedOrRemoved(nint self, char* id) => 0;
 
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int OnDefaultDeviceChanged(nint self, int flow, int role, char* id)
     {
         // Only the device the capture follows: playback, console role. A null id means there is none
@@ -114,19 +154,23 @@ internal sealed unsafe class DefaultDeviceWatch : IDisposable
         return 0;
     }
 
-    [UnmanagedCallersOnly]
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int OnPropertyValueChanged(nint self, char* id, PropertyKey key) => 0;
 
     /// <summary>Calls one of the object's own vtable slots, the way Windows would. For tests.</summary>
     internal int CallDefaultDeviceChanged(int flow, int role)
-        => ((delegate* unmanaged<nint, int, int, char*, int>)Vtable[6])(ComPointer, flow, role, null);
+        => ((delegate* unmanaged[Stdcall]<nint, int, int, char*, int>)Vtable[6])(ComPointer, flow, role, null);
 
     /// <summary>For tests: QueryInterface through the vtable.</summary>
     internal int CallQueryInterface(Guid iid, out nint result)
     {
         nint r;
-        var hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)Vtable[0])(ComPointer, &iid, &r);
+        var hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Vtable[0])(ComPointer, &iid, &r);
         result = r;
         return hr;
     }
+
+    /// <summary>For tests: Release through the vtable.</summary>
+    internal uint CallRelease(nint comPointer)
+        => ((delegate* unmanaged[Stdcall]<nint, uint>)Vtable[2])(comPointer);
 }

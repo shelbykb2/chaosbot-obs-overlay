@@ -120,6 +120,25 @@ public static class FeedTests {
             var clear = JsonSerializer.SerializeToNode(capture.Messages.Last(x => x.Method == "chatClear").Args[0])!;
             Require(clear["user"]?.GetValue<string>() == "viewer", "The renderer receives the moderation target.");
 
+            // Null resub message must not throw during EventSub notification processing.
+            var nullResub = Encoding.UTF8.GetBytes("""{"metadata":{"message_type":"notification","message_id":"resub-null-1"},"payload":{"subscription":{"type":"channel.subscription.message"},"event":{"user_name":"viewer","cumulative_months":3,"message":null}}}""");
+            await (Task<string?>)typeof(Feeds).GetMethod("ProcessEventSub", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(feeds, [nullResub, false, (Action)(() => {}), CancellationToken.None])!;
+
+            // Twitch DCF returns {"status":400,"message":"authorization_pending"} rather than RFC 8628 "error".
+            handler.Respond = request => {
+                if (request.RequestUri?.AbsolutePath == "/oauth2/token")
+                    return Json(HttpStatusCode.BadRequest, """{"status":400,"message":"authorization_pending"}""");
+                throw new InvalidOperationException("Unexpected fake DCF request.");
+            };
+            SetField(connections, "twitchDeviceCode", "dcf-code");
+            SetField(connections, "twitchDeviceNext", DateTimeOffset.UtcNow.AddSeconds(-1));
+            SetField(connections, "twitchDeviceExpires", DateTimeOffset.UtcNow.AddMinutes(5));
+            connections.SetTwitchStatus("Waiting for sign in");
+            await connections.PollTwitchAuthorization();
+            var dcfStatus = JsonSerializer.SerializeToNode(connections.PublicStatus())!;
+            Require(dcfStatus["twitch"]?["status"]?.GetValue<string>() == "Waiting for sign in", "Twitch DCF authorization_pending in message field keeps waiting.");
+            SetField<string?>(connections, "twitchDeviceCode", null);
+
             state.Save(JsonNode.Parse("""{"schemaVersion":1,"activeSceneId":"manual","scenes":[{"id":"manual","name":"Manual","showFor":[],"elements":[]},{"id":"auto","name":"Auto","showFor":[{"kind":"game","value":"wardogs","label":"Wardogs"}],"elements":[]}]}""")!.AsObject());
             await feeds.SwitchForGame("wardogs", CancellationToken.None);
             Require(state.Document["activeSceneId"]?.GetValue<string>() == "auto", "A changed game selects its layout.");

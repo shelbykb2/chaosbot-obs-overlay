@@ -18,6 +18,7 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrent>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -44,19 +45,24 @@ static QElapsedTimer g_clock;
 static std::atomic<bool> g_dirty{true};
 static std::atomic<bool> g_want_frame{false};
 static std::atomic<bool> g_encoding{false};
-static std::atomic<uint32_t> g_base_w{1920}, g_base_h{1080};
+static std::atomic<uint64_t> g_base_size{(1920ULL << 32) | 1080ULL};
+static QThreadPool *g_encode_pool = nullptr;
+static int g_last_removed = -1;
 
 // Graphics thread only.
 static gs_texrender_t *g_tr = nullptr;
 static gs_stagesurf_t *g_ss = nullptr;
 static uint32_t g_ss_w = 0, g_ss_h = 0;
 
-static bool starts_with(const char *s, const char *prefix) { return strncmp(s, prefix, strlen(prefix)) == 0; }
+static bool starts_with(const char *s, const char *prefix) { return s && strncmp(s, prefix, strlen(prefix)) == 0; }
 
 static bool is_ours(obs_source_t *src)
 {
-	if (strcmp(obs_source_get_id(src), "browser_source") != 0) return false;
+	if (!src) return false;
+	const char *id = obs_source_get_id(src);
+	if (!id || strcmp(id, "browser_source") != 0) return false;
 	obs_data_t *s = obs_source_get_settings(src);
+	if (!s) return false;
 	const char *url = obs_data_get_string(s, "url");
 	const bool ours = starts_with(url, "http://127.0.0.1:5260/") || starts_with(url, "http://localhost:5260/") ||
 			  starts_with(url, "http://127.0.0.1:5051/") || starts_with(url, "http://localhost:5051/");
@@ -66,6 +72,7 @@ static bool is_ours(obs_source_t *src)
 
 static obs_scene_t *scene_or_group(obs_source_t *src)
 {
+	if (!src) return nullptr;
 	if (obs_scene_t *sc = obs_scene_from_source(src)) return sc;
 	return obs_group_from_source(src);
 }
@@ -93,11 +100,6 @@ static bool contains_ours(obs_source_t *src, int depth)
 	return found;
 }
 
-struct Pending {
-	obs_sceneitem_t *item;
-	obs_scene_t *child; // filtered copy for a nested scene/group, or null to just remove
-};
-
 static void copy_item_look(obs_sceneitem_t *from, obs_sceneitem_t *to)
 {
 	obs_transform_info info;
@@ -120,22 +122,27 @@ static obs_scene_t *filtered_copy(obs_scene_t *real, int depth, int *removed)
 	if (!dup) return nullptr;
 
 	std::vector<obs_sceneitem_t *> drop, swap;
-	std::pair<std::vector<obs_sceneitem_t *> *, std::vector<obs_sceneitem_t *> *> lists_(&drop, &swap);
+	struct EnumCtx {
+		std::vector<obs_sceneitem_t *> *drop;
+		std::vector<obs_sceneitem_t *> *swap;
+		int depth;
+	} ctx{&drop, &swap, depth};
 	obs_scene_enum_items(
 		dup,
 		[](obs_scene_t *, obs_sceneitem_t *item, void *p) {
-			auto *lists = static_cast<std::pair<std::vector<obs_sceneitem_t *> *, std::vector<obs_sceneitem_t *> *> *>(p);
+			auto *c = static_cast<EnumCtx *>(p);
 			obs_source_t *src = obs_sceneitem_get_source(item);
 			if (is_ours(src)) {
 				obs_sceneitem_addref(item);
-				lists->first->push_back(item);
-			} else if (scene_or_group(src) && contains_ours(src, 1)) {
+				c->drop->push_back(item);
+			} else if (c->depth + 1 < kMaxDepth && scene_or_group(src) &&
+				   contains_ours(src, c->depth + 1)) {
 				obs_sceneitem_addref(item);
-				lists->second->push_back(item);
+				c->swap->push_back(item);
 			}
 			return true;
 		},
-		&lists_);
+		&ctx);
 
 	for (obs_sceneitem_t *it : drop) {
 		obs_sceneitem_remove(it);
@@ -204,8 +211,8 @@ static void update_base_size()
 	obs_canvas_t *canvas = obs_get_main_canvas();
 	obs_video_info ovi;
 	if (canvas && obs_canvas_get_video_info(canvas, &ovi) && ovi.base_width && ovi.base_height) {
-		g_base_w = ovi.base_width;
-		g_base_h = ovi.base_height;
+		g_base_size.store((static_cast<uint64_t>(ovi.base_width) << 32) | ovi.base_height,
+				  std::memory_order_relaxed);
 	}
 	if (canvas) obs_canvas_release(canvas);
 }
@@ -226,22 +233,31 @@ static void rebuild(obs_source_t *real)
 	signal_handler_t *sh = obs_source_get_signal_handler(real);
 	for (const char *sig : kSignals)
 		signal_handler_connect(sh, sig, on_scene_signal, nullptr);
-	g_dup_of = obs_source_get_name(real);
+	const char *name = obs_source_get_name(real);
+	const std::string next_name = name ? name : "";
+	const bool changed = next_name != g_dup_of || removed != g_last_removed;
+	g_dup_of = next_name;
+	g_last_removed = removed;
 	g_built_at = g_clock.elapsed();
 	g_dirty = false;
-	obs_log(LOG_INFO, "mirror rebuilt from scene '%s' (%d overlay source(s) excluded)", g_dup_of.c_str(), removed);
+	obs_log(changed ? LOG_INFO : LOG_DEBUG, "mirror rebuilt from scene '%s' (%d overlay source(s) excluded)",
+		g_dup_of.c_str(), removed);
 }
 
 static void tick()
 {
 	if (ms_since_mirror_request() > kActiveWindowMs) {
-		if (!g_dup_of.empty()) drop_dup(); // nobody is looking: cost nothing
+		if (!g_dup_of.empty()) {
+			drop_dup(); // nobody is looking: cost nothing
+			g_last_removed = -1;
+		}
 		return;
 	}
 	update_base_size();
 	obs_source_t *real = current_scene();
 	if (real) {
-		const bool changed = g_dup_of != obs_source_get_name(real);
+		const char *name = obs_source_get_name(real);
+		const bool changed = g_dup_of != (name ? name : "");
 		// Also refresh every 2 s so edits to a source's URL setting are noticed.
 		if (changed || g_dirty || g_clock.elapsed() - g_built_at > kRefreshMs || g_dup_of.empty()) rebuild(real);
 		obs_source_release(real);
@@ -251,13 +267,15 @@ static void tick()
 
 static void encode_job(QByteArray raw, int w, int h, int stride)
 {
+	struct Guard {
+		~Guard() { g_encoding = false; }
+	} reset;
 	QImage img(reinterpret_cast<const uchar *>(raw.constData()), w, h, stride, QImage::Format_RGB32);
 	QByteArray jpeg;
 	QBuffer buf(&jpeg);
 	buf.open(QIODevice::WriteOnly);
 	img.save(&buf, "JPEG", 70);
 	set_mirror_frame(jpeg);
-	g_encoding = false;
 }
 
 static void render_cb(void *, uint32_t, uint32_t)
@@ -272,15 +290,26 @@ static void render_cb(void *, uint32_t, uint32_t)
 	}
 	if (!src) return;
 
-	const uint32_t bw = g_base_w, bh = g_base_h;
-	const uint32_t w = kOutWidth, h = kOutWidth * bh / bw;
+	const uint64_t packed = g_base_size.load(std::memory_order_relaxed);
+	const uint32_t bw = static_cast<uint32_t>(packed >> 32);
+	const uint32_t bh = static_cast<uint32_t>(packed & 0xffffffffu);
+	if (bw == 0 || bh == 0) {
+		obs_source_release(src);
+		return;
+	}
+	const uint32_t w = kOutWidth;
+	const uint32_t h = std::max<uint32_t>(1, (kOutWidth * bh) / bw);
 
 	if (!g_tr) g_tr = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
 	if (!g_ss || g_ss_w != w || g_ss_h != h) {
 		if (g_ss) gs_stagesurface_destroy(g_ss);
 		g_ss = gs_stagesurface_create(w, h, GS_BGRA);
-		g_ss_w = w;
-		g_ss_h = h;
+		g_ss_w = g_ss ? w : 0;
+		g_ss_h = g_ss ? h : 0;
+	}
+	if (!g_tr || !g_ss) {
+		obs_source_release(src);
+		return;
 	}
 
 	gs_texrender_reset(g_tr);
@@ -295,14 +324,20 @@ static void render_cb(void *, uint32_t, uint32_t)
 		gs_blend_state_pop();
 		gs_texrender_end(g_tr);
 
-		gs_stage_texture(g_ss, gs_texrender_get_texture(g_tr));
-		uint8_t *data = nullptr;
-		uint32_t linesize = 0;
-		if (gs_stagesurface_map(g_ss, &data, &linesize)) {
-			QByteArray raw(reinterpret_cast<const char *>(data), (qsizetype)linesize * h);
-			gs_stagesurface_unmap(g_ss);
-			g_encoding = true;
-			(void)QtConcurrent::run(encode_job, raw, (int)w, (int)h, (int)linesize);
+		gs_texture_t *tex = gs_texrender_get_texture(g_tr);
+		if (tex) {
+			gs_stage_texture(g_ss, tex);
+			uint8_t *data = nullptr;
+			uint32_t linesize = 0;
+			if (gs_stagesurface_map(g_ss, &data, &linesize)) {
+				QByteArray raw(reinterpret_cast<const char *>(data), (qsizetype)linesize * h);
+				gs_stagesurface_unmap(g_ss);
+				if (g_encode_pool) {
+					g_encoding = true;
+					(void)QtConcurrent::run(g_encode_pool, encode_job, raw, (int)w, (int)h,
+								(int)linesize);
+				}
+			}
 		}
 	}
 	obs_source_release(src);
@@ -310,8 +345,11 @@ static void render_cb(void *, uint32_t, uint32_t)
 
 void mirror_start()
 {
+	if (g_timer) return;
 	g_clock.start();
 	update_base_size();
+	g_encode_pool = new QThreadPool();
+	g_encode_pool->setMaxThreadCount(1);
 	obs_add_main_render_callback(render_cb, nullptr);
 	g_timer = new QTimer();
 	QObject::connect(g_timer, &QTimer::timeout, tick);
@@ -325,12 +363,19 @@ void mirror_stop()
 	g_timer = nullptr;
 	obs_remove_main_render_callback(render_cb, nullptr);
 	drop_dup();
-	QThreadPool::globalInstance()->waitForDone(2000);
+	g_last_removed = -1;
+	if (g_encode_pool) {
+		g_encode_pool->waitForDone();
+		delete g_encode_pool;
+		g_encode_pool = nullptr;
+	}
 	obs_enter_graphics();
 	if (g_tr) gs_texrender_destroy(g_tr);
 	if (g_ss) gs_stagesurface_destroy(g_ss);
 	g_tr = nullptr;
 	g_ss = nullptr;
+	g_ss_w = 0;
+	g_ss_h = 0;
 	obs_leave_graphics();
 }
 } // namespace overlay

@@ -2,7 +2,7 @@ import { send } from './bridge';
 import { clampBox, type Box } from './geometry';
 import { clone, LIMITS, newId, type El, type PropValue, type Trigger } from './model';
 import { REGISTRY, typeOf } from './registry';
-import { commit, editEl, get, scene, sceneOf, select, set, toast, type Chaos } from './store';
+import { commit, editEl, editElAnyScene, get, scene, sceneOf, select, set, toast, type Chaos } from './store';
 import type { Urls } from './store';
 
 /* Edits the toolbar, the list, the properties panel and the keys share. Each is one undo step. */
@@ -128,7 +128,9 @@ export function setFlag(id: string, key: 'hidden' | 'locked' | 'avoid', value: b
 }
 
 export function rename(id: string, name: string) {
-  commit((d) => editEl(d, id, (el) => (el.name = name.slice(0, LIMITS.maxName))), 'name:' + id);
+  const clean = name.trim().slice(0, LIMITS.maxName);
+  if (!clean) return;
+  commit((d) => editEl(d, id, (el) => (el.name = clean)), 'name:' + id);
 }
 
 export function testHello() {
@@ -194,6 +196,7 @@ export function deleteLayout(id: string) {
     if (d.activeSceneId === id) d.activeSceneId = d.scenes[0].id;
   });
   if (get().editingId === id) set({ editingId: null, sel: [], chaosSel: false });
+  if (get().draft?.id === id) set({ draft: null });
   if (gone) toast(`Deleted ${gone.name}. Ctrl+Z brings it back.`);
 }
 
@@ -304,7 +307,7 @@ export function imageStored(name: string, file: string, size?: { w: number; h: n
   set({ uploads });
   if (!id) return;
   commit((d) =>
-    editEl(d, id, (el) => {
+    editElAnyScene(d, id, (el) => {
       const first = !el.props.file;
       el.props.file = file;
       if (first && size && size.w > 0 && size.h > 0) el.rect = clampBox({ ...el.rect, h: Math.round((el.rect.w * size.h) / size.w) }, 16, 16);
@@ -352,7 +355,7 @@ export function soundStored(name: string, file: string) {
   if (!target) return;
   const [id, key] = target.split('\n');
   commit((d) =>
-    editEl(d, id, (el) => {
+    editElAnyScene(d, id, (el) => {
       el.props[key] = file;
     }),
   );

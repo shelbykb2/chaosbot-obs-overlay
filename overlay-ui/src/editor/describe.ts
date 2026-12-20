@@ -27,8 +27,12 @@ function describeField(f: Field): string {
       return `${f.key}: true|false (${f.label})`;
     case 'pick':
       return `${f.key}: one of ${f.options.map((o) => JSON.stringify(o.value)).join(', ')} (${f.label})`;
-    case 'swatches':
-      return `${f.key}: one of ${f.options.map((o) => `${JSON.stringify(o.value)} ${o.name}`).join(', ')} (${f.label})`;
+    case 'swatches': {
+      const opts = f.auto
+        ? [`"auto" ${f.auto}`, ...f.options.map((o) => `${JSON.stringify(o.value)} ${o.name}`)]
+        : f.options.map((o) => `${JSON.stringify(o.value)} ${o.name}`);
+      return `${f.key}: one of ${opts.join(', ')} (${f.label})`;
+    }
     case 'slider':
       return `${f.key}: number ${f.min} to ${f.max}, step ${f.step} (${f.label})`;
     case 'text':
@@ -115,6 +119,7 @@ export function fieldValue(f: Field, v: unknown): PropValue | undefined {
     case 'pick':
       return typeof v === 'string' && f.options.some((o) => o.value === v) ? v : undefined;
     case 'swatches':
+      if (f.auto && typeof v === 'string' && v.toLowerCase() === 'auto') return 'auto';
       return typeof v === 'string' && f.options.some((o) => o.value.toLowerCase() === v.toLowerCase())
         ? f.options.find((o) => o.value.toLowerCase() === v.toLowerCase())!.value
         : undefined;
@@ -172,6 +177,7 @@ export function validateDraft(raw: unknown, types: TypeSpec[], deps: Deps): Draf
     );
 
     const props: Record<string, PropValue> = { ...T.defaults };
+    if (T.type === 'countdown' && !props.reset) props.reset = new Date().toISOString();
     const given = e.props && typeof e.props === 'object' ? (e.props as Record<string, unknown>) : {};
     const fields = new Map(settable(T.fields).map((f) => [f.key, f]));
     for (const [k, v] of Object.entries(given)) {

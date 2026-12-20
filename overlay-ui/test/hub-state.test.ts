@@ -22,6 +22,15 @@ test('late widgets receive every goal and current moderated chat', () => {
   assert.deepEqual(history.lines, []);
 });
 
+test('a new scene clears any retained scenePreview', () => {
+  const state = new HubState();
+  state.remember('scenePreview', { sceneId: 'gameplay', elements: [] });
+  state.remember('scene', { doc: { scenes: [{ id: 'gameplay', elements: [] }] } });
+  let sawPreview = false;
+  state.replay({ scenePreview: () => { sawPreview = true; } });
+  assert.equal(sawPreview, false);
+});
+
 test('retained history is bounded and deleted goals are not replayed', () => {
   const state = new HubState();
   for (let n = 0; n < 50; n++) state.remember('chat', { line: { id: String(n), user: 'viewer' } });

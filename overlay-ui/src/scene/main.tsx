@@ -64,7 +64,10 @@ function SceneOverlay() {
       () => ({
         scene(raw: unknown) {
           const next = readDoc((raw as { doc?: unknown } | null)?.doc);
-          if (next) setDoc(next);
+          if (next) {
+            setDoc(next);
+            setPreview(null);
+          }
         },
         scenePreview: (raw: unknown) => setPreview(readPreview(raw)),
       }),

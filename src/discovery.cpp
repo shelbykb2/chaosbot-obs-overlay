@@ -8,14 +8,17 @@
 #include <QJsonObject>
 #include <QRandomGenerator>
 #include <QSaveFile>
+#include <QStandardPaths>
 #include <cstring>
+#include <mutex>
 
 namespace overlay {
 static QByteArray g_token;
+static std::once_flag g_token_once;
 
 const QByteArray &session_token()
 {
-	if (g_token.isEmpty()) {
+	std::call_once(g_token_once, [] {
 		QByteArray raw(32, 0);
 		QRandomGenerator *rng = QRandomGenerator::system();
 		for (int i = 0; i < 32; i += 4) {
@@ -23,7 +26,7 @@ const QByteArray &session_token()
 			memcpy(raw.data() + i, &v, 4);
 		}
 		g_token = raw.toHex();
-	}
+	});
 	return g_token;
 }
 
@@ -45,8 +48,10 @@ bool token_matches(const QByteArray &presented)
 static QString discovery_dir()
 {
 	QString base = qEnvironmentVariable("CHAOSBOT_OVERLAY_DATA_DIR");
-	if (base.isEmpty()) base = qEnvironmentVariable("LOCALAPPDATA") + "/ChaosBot Overlay";
-	return base;
+	if (!base.isEmpty()) return base;
+	QString local = qEnvironmentVariable("LOCALAPPDATA");
+	if (local.isEmpty()) local = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+	return local + "/ChaosBot Overlay";
 }
 
 static QString discovery_path() { return discovery_dir() + "/plugin.json"; }
@@ -63,17 +68,19 @@ bool write_discovery(quint16 port, bool schedules_browser_sources)
 	o["runtimePort"] = 5261;
 	// ChaosBot trusts only an explicit true; an older plugin leaves this out.
 	o["schedulesBrowserSources"] = schedules_browser_sources;
-	QSaveFile f(discovery_path());
+	const QString path = discovery_path();
+	QSaveFile f(path);
 	if (!f.open(QIODevice::WriteOnly)) {
-		obs_log(LOG_WARNING, "could not write %s", qPrintable(discovery_path()));
+		obs_log(LOG_WARNING, "could not write %s", qPrintable(path));
 		return false;
 	}
 	f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
 	if (!f.commit()) {
-		obs_log(LOG_WARNING, "could not save %s", qPrintable(discovery_path()));
+		obs_log(LOG_WARNING, "could not save %s", qPrintable(path));
 		return false;
 	}
-	obs_log(LOG_INFO, "wrote %s", qPrintable(discovery_path()));
+	QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+	obs_log(LOG_INFO, "wrote %s", qPrintable(path));
 	return true;
 }
 

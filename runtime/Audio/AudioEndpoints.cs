@@ -113,8 +113,9 @@ internal static unsafe partial class AudioEndpoints
         try
         {
             var key = new PropertyKey { FormatId = FriendlyNameFormat, PropertyId = 14 };
-            var value = stackalloc byte[24];
-            new Span<byte>(value, 24).Clear();
+            var storage = stackalloc ulong[3];
+            storage[0] = storage[1] = storage[2] = 0;
+            var value = (byte*)storage;
             if (((delegate* unmanaged[MemberFunction]<nint, PropertyKey*, byte*, int>)Slot(store, 5))(store, &key, value) < 0)
             {
                 return string.Empty;
@@ -256,9 +257,9 @@ internal static unsafe partial class AudioEndpoints
             using var process = Process.GetProcessById((int)pid);
             return process.ProcessName;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException or NotSupportedException)
         {
-            return null; // it exited
+            return null; // exited or inaccessible (e.g. elevated/protected process)
         }
     }
 

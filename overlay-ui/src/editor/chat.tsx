@@ -109,17 +109,17 @@ function useChat(live: boolean, playing: boolean): ChatLine[] {
 /** Lines older than `seconds` are left out. One timer, set for the next line to go. */
 function useFade(lines: ChatLine[], seconds: number): ChatLine[] {
   const [born] = useState(() => new Map<string, number>());
-  const [, tick] = useState(0);
-  const now = Date.now();
+  const [n, tick] = useState(0);
+  const now = performance.now();
   for (const l of lines) if (!born.has(l.id)) born.set(l.id, now);
   for (const id of born.keys()) if (!lines.some((l) => l.id === id)) born.delete(id);
   const keep = seconds > 0 ? lines.filter((l) => now - (born.get(l.id) ?? now) < seconds * 1000) : lines;
   const nextDue = seconds > 0 && keep.length ? Math.min(...keep.map((l) => (born.get(l.id) ?? now) + seconds * 1000)) : 0;
   useEffect(() => {
     if (!nextDue) return;
-    const t = window.setTimeout(() => tick((x) => x + 1), Math.max(50, nextDue - Date.now()));
+    const t = window.setTimeout(() => tick((x) => x + 1), Math.max(50, nextDue - performance.now()));
     return () => window.clearTimeout(t);
-  }, [nextDue]);
+  }, [nextDue, n]);
   return keep;
 }
 

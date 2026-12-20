@@ -12,6 +12,33 @@ import { scene, selected, useStore } from './store';
 /* The properties panel. Built from the selected element's registry entry: its fields, then size
    and position, then the actions. */
 
+function NameInput(props: { id: string; name: string }) {
+  const [draft, setDraft] = useState(props.name);
+  useEffect(() => setDraft(props.name), [props.id, props.name]);
+  const finish = () => {
+    const clean = draft.trim().slice(0, LIMITS.maxName);
+    if (clean && clean !== props.name) rename(props.id, clean);
+    else setDraft(props.name);
+  };
+  return (
+    <input
+      class="text-in"
+      value={draft}
+      maxLength={LIMITS.maxName}
+      aria-label="Name"
+      onInput={(e) => setDraft((e.target as HTMLInputElement).value)}
+      onBlur={finish}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+        if (e.key === 'Escape') {
+          setDraft(props.name);
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+    />
+  );
+}
+
 function Sec(props: { label: string; hint?: string; children: ComponentChildren }) {
   return (
     <div class="p-sec">
@@ -334,13 +361,7 @@ function One(props: { el: El }) {
       </div>
       {T.named && (
         <Sec label="Name" hint="Only you see this.">
-          <input
-            class="text-in"
-            value={el.name}
-            maxLength={LIMITS.maxName}
-            aria-label="Name"
-            onInput={(e) => rename(el.id, (e.target as HTMLInputElement).value)}
-          />
+          <NameInput id={el.id} name={el.name} />
         </Sec>
       )}
       {!T.editorOnly && (

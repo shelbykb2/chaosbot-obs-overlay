@@ -71,7 +71,7 @@ export function Progress(props: { anchor: Anchor; times?: boolean; active: boole
         if (tEl.current) tEl.current.textContent = fmt(ms);
         if (tRem.current) tRem.current.textContent = '-' + fmt(anchor.durationMs - ms);
       }
-      if (anchor.playing && active) timer = window.setTimeout(paint, 1000 - (ms % 1000) + 5);
+      if (anchor.playing && active && ms < anchor.durationMs) timer = window.setTimeout(paint, 1000 - (ms % 1000) + 5);
     };
     paint();
     return () => clearTimeout(timer);

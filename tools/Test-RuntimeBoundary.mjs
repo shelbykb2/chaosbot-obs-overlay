@@ -15,10 +15,12 @@ const port = probe.address().port;
 await new Promise((resolve) => probe.close(resolve));
 const root = await mkdtemp(join(tmpdir(), 'overlay-boundary-'));
 const base = `http://127.0.0.1:${port}`;
+const token = randomBytes(24).toString('hex');
 const child = spawn('dotnet', [fileURLToPath(new URL('../runtime/bin/Release/net10.0/ChaosBot.Overlay.Runtime.dll', import.meta.url)),
   '--site', join(root, 'site'), '--pages', fileURLToPath(new URL('../data/site/', import.meta.url)),
-  '--port', String(port), '--token', randomBytes(24).toString('hex'), '--parent', String(process.pid)],
-  { windowsHide: true, stdio: 'ignore' });
+  '--port', String(port), '--token-stdin', '--parent', String(process.pid)],
+  { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+child.stdin.write(token + '\n');
 const closed = new Promise((resolve) => child.once('close', resolve));
 let startError;
 child.once('error', (error) => { startError = error; });
@@ -56,8 +58,33 @@ try {
   const allowed = await fetch(base + '/overlay/hub/negotiate?negotiateVersion=1', { method: 'POST', headers: { Origin: 'http://127.0.0.1:5260' } });
   assert.equal(allowed.status, 200);
   assert.equal(allowed.headers.get('access-control-allow-origin'), 'http://127.0.0.1:5260');
-  console.log('Real HTTP/SignalR origin boundary passed: local upgrades accepted, foreign upgrades and negotiation rejected.');
+
+  // Verify editor cookie is derived (not the raw Bearer token), /editor/ works with trailing-slash --pages,
+  // traversal out of /editor/ is blocked, and cross-origin GETs from port 5260 to /api/private/* are rejected.
+  const login = await fetch(`${base}/editor/?token=${token}`, { redirect: 'manual' });
+  assert.equal(login.status, 302);
+  const setCookie = login.headers.get('set-cookie') || '';
+  const cookiePair = setCookie.split(';')[0];
+  assert.ok(cookiePair.startsWith('overlay-editor='), 'Editor cookie was not issued');
+  assert.ok(!cookiePair.includes(token), 'Editor cookie must not contain the raw master Bearer token');
+  assert.equal((await fetch(`${base}/editor/`, { headers: { Cookie: cookiePair } })).status, 200);
+  assert.equal((await fetch(`${base}/editor/..%5cindex.html`, { headers: { Cookie: cookiePair } })).status, 404);
+  const crossOriginPrivate = await fetch(`${base}/api/private/settings`, {
+    headers: { Cookie: cookiePair, Origin: 'http://127.0.0.1:5260' },
+  });
+  assert.equal(crossOriginPrivate.status, 403);
+  assert.equal(crossOriginPrivate.headers.get('access-control-allow-origin'), null);
+
+  // Verify closing stdin triggers clean shutdown without killing.
+  child.stdin.end();
+  const exitCode = await Promise.race([
+    closed,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Runtime did not exit cleanly on stdin EOF')), 5000)),
+  ]);
+  assert.equal(exitCode, 0);
+  console.log('Real HTTP/SignalR origin boundary, editor cookie isolation, and stdin shutdown passed.');
 } finally {
+  try { child.stdin.end(); } catch { }
   if (child.exitCode === null) child.kill();
   await closed;
   assert.equal(resolve(dirname(root)), resolve(tmpdir()));

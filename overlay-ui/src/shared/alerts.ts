@@ -56,6 +56,30 @@ export function headline(a: TwitchAlert, template: string | undefined): string {
   return t.replace(/\{(name|amount)\}/g, (_, k: string) => (k === 'name' ? a.name : a.amount.toLocaleString('en-US'))).slice(0, 160);
 }
 
+/** Splits the alert headline around `{name}` tokens so bolding never hits a matching word earlier in the template. */
+export function headlineParts(a: TwitchAlert, template: string | undefined): { text: string; bold: boolean }[] {
+  const t = (template ?? '').trim() || DEFAULT_TEMPLATES[a.kind];
+  const parts: { text: string; bold: boolean }[] = [];
+  const re = /\{(name|amount)\}/g;
+  let last = 0;
+  let used = 0;
+  let m: RegExpExecArray | null;
+  const push = (chunk: string, bold: boolean) => {
+    if (!chunk || used >= 160) return;
+    const take = chunk.slice(0, 160 - used);
+    used += take.length;
+    parts.push({ text: take, bold });
+  };
+  while ((m = re.exec(t))) {
+    if (m.index > last) push(t.slice(last, m.index), false);
+    if (m[1] === 'name') push(a.name, true);
+    else push(a.amount.toLocaleString('en-US'), false);
+    last = m.index + m[0].length;
+  }
+  if (last < t.length) push(t.slice(last), false);
+  return parts;
+}
+
 /** Does this alert pass the element's switches and minimums? */
 export function wanted(a: TwitchAlert, p: Record<string, unknown>): boolean {
   const s = settingFor(a.kind);
