@@ -1,6 +1,6 @@
 # ChaosBot OBS Overlay
 
-A free, open-source overlay creator for OBS Studio on Windows. Create and save layouts directly in the **Overlay** dock. The editor and live overlays run with OBS; ChaosBot is optional.
+A free, open-source overlay creator for OBS Studio on Windows. Create and save layouts directly in the **Overlay** dock. The editor and live overlays run with OBS; [ChaosBot](https://chaosbot.shelbykb.dev/) is optional.
 
 The editor includes text, pictures, shapes, webcam frames, countdowns, Twitch chat, alerts and goals, Spotify cards and an audio visualizer. Use multiple scenes and game-based switching, and position elements against a live preview of OBS. Imported ChaosBot layouts retain their saved data; bot-control and mascot features belong to ChaosBot.
 
